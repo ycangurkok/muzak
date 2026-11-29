@@ -1,0 +1,26 @@
+{
+  "name": "muzak",
+  "version": "0.1.0",
+  "description": "High-performance Discord music bot powered by discord.js, Lavalink v4, and SQLite",
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node --env-file-if-exists=.env dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --experimental-strip-types tests/*.test.ts"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.0",
+    "lavalink-client": "^2.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}

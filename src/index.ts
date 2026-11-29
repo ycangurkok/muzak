@@ -1,0 +1,158 @@
+import { Client, Events, GatewayIntentBits } from "discord.js";
+import type { VoicePacket } from "lavalink-client";
+import { loadConfig } from "./config.js";
+import { MuzakDatabase } from "./db/database.js";
+import { HistoryRepository } from "./db/historyRepository.js";
+import { registerSlashCommands } from "./discord/commands/index.js";
+import { handleInteraction } from "./discord/interactions.js";
+import { handlePrefixMessage } from "./discord/prefixCommands.js";
+import {
+  LavalinkPlayerManagerAdapter,
+  lavalinkTrackToMusicTrack,
+} from "./music/lavalinkAdapter.js";
+import { MusicService } from "./music/musicService.js";
+import { TrackCache } from "./music/trackCache.js";
+import { createLogger } from "./utils/logger.js";
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const logger = createLogger(config.logLevel);
+
+  const database = new MuzakDatabase(config.databasePath);
+  const historyRepo = new HistoryRepository(database.db);
+  const trackCache = new TrackCache(config.trackCacheTtlMs, config.trackCacheMaxEntries);
+
+  const intents: GatewayIntentBits[] = [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildVoiceStates,
+  ];
+
+  if (config.prefixCommandsEnabled) {
+    intents.push(GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent);
+  }
+
+  const client = new Client({ intents });
+  const lavalinkAdapter = new LavalinkPlayerManagerAdapter(client, config, logger);
+  const musicService = new MusicService({
+    players: lavalinkAdapter,
+    history: historyRepo,
+    trackCache,
+    logger,
+  });
+
+  // Forward raw voice gateway events to Lavalink (required for voice connection handshake)
+  client.on(Events.Raw, (packet: { t?: string | null; op?: number }) => {
+    if (packet?.t && packet.t !== "PRESENCE_UPDATE") {
+      logger.debug("Gateway dispatch", { event: packet.t });
+    }
+    void lavalinkAdapter.manager.sendRawData(packet as VoicePacket);
+  });
+
+  // Persist every played track into SQLite history
+  lavalinkAdapter.manager.on("trackStart", (player, track) => {
+    if (!track) return;
+    const normalized = lavalinkTrackToMusicTrack(track);
+    musicService.recordTrackStarted(player.guildId, normalized);
+    logger.debug("Track started", {
+      guildId: player.guildId,
+      title: normalized.title,
+      requester: normalized.requester.tag,
+    });
+  });
+
+  lavalinkAdapter.manager.on("trackError", (player, track, payload) => {
+    logger.error("Track playback error", {
+      guildId: player.guildId,
+      title: track?.info?.title ?? "unknown",
+      message: payload.exception?.message ?? "unknown",
+    });
+  });
+
+  lavalinkAdapter.manager.on("trackStuck", (player, track, payload) => {
+    logger.warn("Track stuck", {
+      guildId: player.guildId,
+      title: track?.info?.title ?? "unknown",
+      thresholdMs: payload.thresholdMs,
+    });
+  });
+
+  client.on(Events.Debug, (info) => {
+    logger.debug("Discord debug", { info });
+  });
+
+  client.on(Events.Error, (error) => {
+    logger.error("Discord client error", { error: error.message });
+  });
+
+  client.on(Events.Warn, (warning) => {
+    logger.warn("Discord client warning", { warning });
+  });
+
+  client.on(Events.ShardError, (error, shardId) => {
+    logger.error("Discord shard error", { shardId, error: error.message });
+  });
+
+  client.on(Events.ShardDisconnect, (event, shardId) => {
+    logger.warn("Discord shard disconnected", { shardId, code: event.code, reason: event.reason });
+  });
+
+  client.on(Events.ShardReconnecting, (shardId) => {
+    logger.warn("Discord shard reconnecting", { shardId });
+  });
+
+  client.on(Events.ShardResume, (shardId, replayedEvents) => {
+    logger.info("Discord shard resumed", { shardId, replayedEvents });
+  });
+
+  client.on(Events.InteractionCreate, (interaction) => {
+    void handleInteraction(interaction, musicService, logger);
+  });
+
+  if (config.prefixCommandsEnabled) {
+    client.on(Events.MessageCreate, (message) => {
+      void handlePrefixMessage(message, config.commandPrefix, musicService, logger);
+    });
+  }
+
+  client.once(Events.ClientReady, async (readyClient) => {
+    logger.info("Discord client ready", {
+      user: readyClient.user.tag,
+      guilds: readyClient.guilds.cache.size,
+      prefixCommandsEnabled: config.prefixCommandsEnabled,
+    });
+
+    await lavalinkAdapter.manager.init({
+      id: readyClient.user.id,
+      username: readyClient.user.username,
+    });
+
+    await registerSlashCommands(config, logger);
+  });
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info("Shutting down Muzak", { signal });
+    try {
+      await client.destroy();
+      database.close();
+    } catch (error) {
+      logger.error("Error during shutdown", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      process.exit(0);
+    }
+  };
+
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
+  await client.login(config.discordToken);
+}
+
+main().catch((error) => {
+  console.error("Fatal startup error:", error);
+  process.exit(1);
+});

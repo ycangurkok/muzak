@@ -1,0 +1,154 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { loadConfig } from "../src/config.js";
+import { ALL_COMMANDS, COMMAND_MAP } from "../src/discord/commands/index.js";
+import {
+  buildClearEmbed,
+  buildHistoryEmbed,
+  buildHistorySelectRow,
+  buildPauseEmbed,
+  buildPlayResultEmbed,
+  buildPrevEmbed,
+  buildQueueEmbed,
+  buildRestartEmbed,
+  buildSeekEmbed,
+  buildSkipEmbed,
+  formatDuration,
+} from "../src/discord/embeds.js";
+import { parsePrefixMessage } from "../src/discord/prefixCommands.js";
+import type { MusicTrack } from "../src/types/music.js";
+
+const sampleTrack: MusicTrack = {
+  encoded: "enc-1",
+  identifier: "vid1",
+  title: "Daft Punk - Harder, Better, Faster, Stronger",
+  author: "Daft Punk",
+  uri: "https://www.youtube.com/watch?v=vid1",
+  durationMs: 225_000,
+  artworkUrl: null,
+  isStream: false,
+  isSeekable: true,
+  sourceName: "youtube",
+  requester: { id: "u1", tag: "Alice#0001" },
+};
+
+test("Slash command registry exposes all commands with valid JSON", () => {
+  const names = ALL_COMMANDS.map((c) => c.data.name).sort();
+  assert.deepEqual(names, [
+    "clear",
+    "history",
+    "leave",
+    "pause",
+    "play",
+    "prev",
+    "queue",
+    "restart",
+    "resume",
+    "seek",
+    "skip",
+  ]);
+
+  for (const cmd of ALL_COMMANDS) {
+    assert.equal(COMMAND_MAP.get(cmd.data.name), cmd);
+    const json = cmd.data.toJSON();
+    assert.equal(json.name, cmd.data.name);
+    assert.ok(json.description.length > 0);
+  }
+});
+
+test("parsePrefixMessage parses commands and arguments cleanly", () => {
+  assert.deepEqual(parsePrefixMessage("!play https://youtu.be/abc", "!"), {
+    command: "play",
+    args: "https://youtu.be/abc",
+  });
+  assert.deepEqual(parsePrefixMessage("!SKIP", "!"), {
+    command: "skip",
+    args: "",
+  });
+  assert.equal(parsePrefixMessage("hello world", "!"), null);
+  assert.equal(parsePrefixMessage("!", "!"), null);
+});
+
+test("formatDuration and embed builders produce clean Discord payloads", () => {
+  assert.equal(formatDuration(0), "0:00");
+  assert.equal(formatDuration(225_000), "3:45");
+  assert.equal(formatDuration(3_725_000), "1:02:05");
+  assert.equal(formatDuration(0, true), "LIVE");
+
+  const playEmbed = buildPlayResultEmbed({
+    mode: "playing",
+    track: sampleTrack,
+    addedCount: 1,
+    playlistName: null,
+    queuePosition: 0,
+    startedPlayback: true,
+    cacheHit: false,
+  }).toJSON();
+  assert.equal(playEmbed.title, "Now Playing");
+
+  const skipEmbed = buildSkipEmbed({
+    skippedTrack: sampleTrack,
+    nextTrack: null,
+  }).toJSON();
+  assert.equal(skipEmbed.title, "Skipped");
+
+  const prevEmbed = buildPrevEmbed({
+    track: sampleTrack,
+    requeuedCurrent: null,
+    fromDatabaseHistory: true,
+  }).toJSON();
+  assert.equal(prevEmbed.title, "Previous Track");
+  assert.ok(prevEmbed.footer?.text.includes("saved playback history"));
+
+  const queueEmbed = buildQueueEmbed({
+    current: sampleTrack,
+    upcoming: [],
+    previous: [],
+    playing: true,
+    paused: false,
+  }).toJSON();
+  assert.equal(queueEmbed.title, "Queue");
+
+  assert.equal(
+    buildClearEmbed({ stoppedTrack: sampleTrack, clearedCount: 3 }).toJSON().title,
+    "Playback Stopped & Queue Cleared",
+  );
+  assert.equal(
+    buildPauseEmbed({ track: sampleTrack, paused: true }).toJSON().title,
+    "Paused",
+  );
+  assert.equal(
+    buildPauseEmbed({ track: sampleTrack, paused: false }).toJSON().title,
+    "Resumed",
+  );
+  assert.equal(
+    buildRestartEmbed({ track: sampleTrack, resumed: false }).toJSON().title,
+    "Restarted",
+  );
+  const seekEmbed = buildSeekEmbed({ track: sampleTrack, positionMs: 90_000 }).toJSON();
+  assert.equal(seekEmbed.title, "Seeked");
+  assert.ok(seekEmbed.description?.includes("1:30"));
+
+  const entries = [{ id: 42, track: sampleTrack, playedAt: Date.now() }];
+  assert.equal(buildHistoryEmbed(entries).toJSON().title, "Playback History");
+  const selectJson = buildHistorySelectRow(entries).toJSON();
+  assert.equal(selectJson.components.length, 1);
+});
+
+test("loadConfig validates required env vars and parses defaults", () => {
+  assert.throws(() => loadConfig({}), /DISCORD_TOKEN/);
+
+  const cfg = loadConfig({
+    DISCORD_TOKEN: "tok",
+    DISCORD_CLIENT_ID: "cid",
+    PREFIX_COMMANDS_ENABLED: "true",
+    LAVALINK_PORT: "2444",
+  });
+
+  assert.equal(cfg.discordToken, "tok");
+  assert.equal(cfg.discordClientId, "cid");
+  assert.equal(cfg.lavalink.host, "localhost");
+  assert.equal(cfg.lavalink.port, 2444);
+  assert.equal(cfg.prefixCommandsEnabled, true);
+  assert.equal(cfg.commandPrefix, "!");
+});

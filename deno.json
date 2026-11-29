@@ -1,0 +1,13 @@
+{
+  "nodeModulesDir": "auto",
+  "unstable": ["sloppy-imports"],
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true
+  },
+  "tasks": {
+    "dev": "deno run --allow-all --env-file=.env src/index.ts",
+    "check": "deno check src/index.ts tests/*.test.ts",
+    "test": "deno test --allow-read --allow-write --allow-env tests/"
+  }
+}

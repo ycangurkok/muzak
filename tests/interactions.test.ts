@@ -1,0 +1,393 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ManagerUtils } from "lavalink-client";
+import type { Interaction, Message } from "discord.js";
+import { MuzakDatabase } from "../src/db/database.js";
+import { HistoryRepository } from "../src/db/historyRepository.js";
+import { BUTTON_IDS, SELECT_IDS } from "../src/discord/embeds.js";
+import { handleInteraction } from "../src/discord/interactions.js";
+import { handlePrefixMessage } from "../src/discord/prefixCommands.js";
+import { lavalinkTrackToMusicTrack } from "../src/music/lavalinkAdapter.js";
+import { MusicService } from "../src/music/musicService.js";
+import { TrackCache } from "../src/music/trackCache.js";
+import type {
+  CreatePlayerParams,
+  GuildPlayerAdapter,
+  MusicTrack,
+  PlayerManagerAdapter,
+  TrackRequesterInfo,
+  TrackSearchResult,
+} from "../src/types/music.js";
+import type { Logger } from "../src/utils/logger.js";
+
+const silentLogger: Logger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+function makeTrack(id: string, requester: TrackRequesterInfo): MusicTrack {
+  return {
+    encoded: `enc-${id}`,
+    identifier: id,
+    title: `Track ${id}`,
+    author: "Artist",
+    uri: `https://www.youtube.com/watch?v=${id}`,
+    durationMs: 180_000,
+    artworkUrl: null,
+    isStream: false,
+    isSeekable: true,
+    sourceName: "youtube",
+    requester,
+  };
+}
+
+function createInMemoryMusicService() {
+  const db = new MuzakDatabase(":memory:");
+  const history = new HistoryRepository(db.db);
+  const trackCache = new TrackCache(300_000, 50);
+
+  let service!: MusicService;
+
+  const playersMap = new Map<string, GuildPlayerAdapter>();
+  const manager: PlayerManagerAdapter = {
+    hasUsableNode: () => true,
+    getPlayer: (guildId) => playersMap.get(guildId),
+    createPlayer: (params: CreatePlayerParams) => {
+      let connected = false;
+      let playing = false;
+      let paused = false;
+      let positionMs = 0;
+      let current: MusicTrack | null = null;
+      const upcoming: MusicTrack[] = [];
+      const previous: MusicTrack[] = [];
+      let voiceChannelId: string | null = params.voiceChannelId;
+      let textChannelId: string | null = params.textChannelId;
+
+      const adapter: GuildPlayerAdapter = {
+        get guildId() { return params.guildId; },
+        get voiceChannelId() { return voiceChannelId; },
+        get textChannelId() { return textChannelId; },
+        get connected() { return connected; },
+        get playing() { return playing; },
+        get paused() { return paused; },
+        get positionMs() { return positionMs; },
+        get currentTrack() { return current; },
+        get upcomingTracks() { return upcoming; },
+        get previousTracks() { return previous; },
+        async connect() { connected = true; },
+        async setVoiceChannel(vc) { voiceChannelId = vc; connected = true; },
+        setTextChannel(tc) { textChannelId = tc; },
+        async search(query, requester): Promise<TrackSearchResult> {
+          const id = query.match(/v=([^&]+)/)?.[1] ?? query;
+          return {
+            loadType: "track",
+            tracks: [makeTrack(id, requester)],
+            playlistName: null,
+            exceptionMessage: null,
+          };
+        },
+        async enqueue(tracks, index) {
+          const list = Array.isArray(tracks) ? tracks : [tracks];
+          if (index === undefined) upcoming.push(...list);
+          else upcoming.splice(index, 0, ...list);
+        },
+        async playNext() {
+          const next = upcoming.shift() ?? null;
+          current = next;
+          playing = next !== null;
+          paused = false;
+          positionMs = 0;
+          if (next) service.recordTrackStarted(params.guildId, next);
+        },
+        async playTrackNow(track) {
+          current = track;
+          playing = true;
+          paused = false;
+          positionMs = 0;
+          service.recordTrackStarted(params.guildId, track);
+        },
+        async skip() {
+          if (current) previous.unshift(current);
+          const next = upcoming.shift() ?? null;
+          current = next;
+          playing = next !== null;
+          paused = false;
+          positionMs = 0;
+          if (next) service.recordTrackStarted(params.guildId, next);
+        },
+        async shiftPrevious() {
+          return previous.shift() ?? null;
+        },
+        async pause() {
+          paused = true;
+        },
+        async resume() {
+          paused = false;
+        },
+        async seek(pos) {
+          positionMs = pos;
+        },
+        async stopAndClear() {
+          if (current) previous.unshift(current);
+          current = null;
+          upcoming.length = 0;
+          playing = false;
+          paused = false;
+          positionMs = 0;
+        },
+        async destroy() {
+          playersMap.delete(params.guildId);
+        },
+      };
+
+      playersMap.set(params.guildId, adapter);
+      return adapter;
+    },
+  };
+
+  service = new MusicService({
+    players: manager,
+    history,
+    trackCache,
+    logger: silentLogger,
+  });
+
+  return { db, service };
+}
+
+test("handleInteraction executes /play, /skip, button prev, and surfaces MusicError embeds", async () => {
+  const { db, service } = createInMemoryMusicService();
+  try {
+    const replies: Array<{ type: string; payload: unknown }> = [];
+
+    const makeSlashInteraction = (
+      commandName: string,
+      voiceChannelId: string | null,
+      query?: string,
+    ): Interaction => {
+      let deferred = false;
+      return {
+        guildId: "g1",
+        channelId: "tc1",
+        commandName,
+        user: { id: "u1", tag: "Alice#0001" },
+        member: { voice: { channelId: voiceChannelId } },
+        options: {
+          getString: (_name: string) => query ?? "",
+          getUser: () => null,
+          getInteger: () => null,
+        },
+        get deferred() { return deferred; },
+        replied: false,
+        isChatInputCommand: () => true,
+        isButton: () => false,
+        isStringSelectMenu: () => false,
+        isRepliable: () => true,
+        deferReply: async () => { deferred = true; },
+        reply: async (payload: unknown) => { replies.push({ type: "reply", payload }); },
+        editReply: async (payload: unknown) => { replies.push({ type: "editReply", payload }); },
+        followUp: async (payload: unknown) => { replies.push({ type: "followUp", payload }); },
+      } as unknown as Interaction;
+    };
+
+    const makeButtonInteraction = (customId: string, voiceChannelId: string | null): Interaction => {
+      let deferred = false;
+      return {
+        guildId: "g1",
+        channelId: "tc1",
+        customId,
+        user: { id: "u1", tag: "Alice#0001" },
+        member: { voice: { channelId: voiceChannelId } },
+        get deferred() { return deferred; },
+        replied: false,
+        isChatInputCommand: () => false,
+        isButton: () => true,
+        isStringSelectMenu: () => false,
+        isRepliable: () => true,
+        deferReply: async () => { deferred = true; },
+        reply: async (payload: unknown) => { replies.push({ type: "reply", payload }); },
+        editReply: async (payload: unknown) => { replies.push({ type: "editReply", payload }); },
+        followUp: async (payload: unknown) => { replies.push({ type: "followUp", payload }); },
+      } as unknown as Interaction;
+    };
+
+    // Play song 1 and queue song 2 via slash commands
+    await handleInteraction(
+      makeSlashInteraction("play", "vc-1", "https://youtu.be/one"),
+      service,
+      silentLogger,
+    );
+    await handleInteraction(
+      makeSlashInteraction("play", "vc-1", "https://youtu.be/two"),
+      service,
+      silentLogger,
+    );
+
+    // Skip via button click
+    await handleInteraction(makeButtonInteraction(BUTTON_IDS.skip, "vc-1"), service, silentLogger);
+    assert.equal(service.getQueue("g1").current?.identifier, "two");
+
+    // Prev via button click
+    await handleInteraction(makeButtonInteraction(BUTTON_IDS.prev, "vc-1"), service, silentLogger);
+    assert.equal(service.getQueue("g1").current?.identifier, "one");
+    assert.equal(service.getQueue("g1").upcoming[0]?.identifier, "two");
+
+    // User not in voice gets graceful error embed instead of throwing
+    await handleInteraction(
+      makeSlashInteraction("skip", null),
+      service,
+      silentLogger,
+    );
+    const lastReply = replies[replies.length - 1]?.payload as { embeds: Array<{ toJSON(): { description?: string } }> };
+    assert.ok(lastReply.embeds[0]?.toJSON().description?.includes("Join a voice channel"));
+
+    // Pause/resume & restart buttons + /seek + /clear + /history select menu replay
+    await handleInteraction(
+      makeButtonInteraction(BUTTON_IDS.togglePause, "vc-1"),
+      service,
+      silentLogger,
+    );
+    assert.equal(service.getQueue("g1").paused, true);
+
+    await handleInteraction(
+      makeButtonInteraction(BUTTON_IDS.restart, "vc-1"),
+      service,
+      silentLogger,
+    );
+    assert.equal(service.getQueue("g1").paused, false);
+
+    await handleInteraction(
+      makeSlashInteraction("seek", "vc-1", "1:15"),
+      service,
+      silentLogger,
+    );
+
+    await handleInteraction(
+      makeSlashInteraction("clear", "vc-1"),
+      service,
+      silentLogger,
+    );
+    assert.equal(service.getQueue("g1").current, null);
+    assert.equal(service.getQueue("g1").upcoming.length, 0);
+
+    // /history lists played songs and select menu replays one immediately
+    await handleInteraction(
+      makeSlashInteraction("history", "vc-1"),
+      service,
+      silentLogger,
+    );
+    const historyEntries = service.getHistory({ guildId: "g1" });
+    assert.ok(historyEntries.length >= 2);
+    const pickId = String(historyEntries[0]!.id);
+
+    let selectDeferred = false;
+    const selectInteraction = {
+      guildId: "g1",
+      channelId: "tc1",
+      customId: SELECT_IDS.historyPlay,
+      values: [pickId],
+      user: { id: "u2", tag: "Bob#0002" },
+      member: { voice: { channelId: "vc-1" } },
+      get deferred() { return selectDeferred; },
+      replied: false,
+      isChatInputCommand: () => false,
+      isButton: () => false,
+      isStringSelectMenu: () => true,
+      isRepliable: () => true,
+      deferReply: async () => { selectDeferred = true; },
+      reply: async (payload: unknown) => { replies.push({ type: "reply", payload }); },
+      editReply: async (payload: unknown) => { replies.push({ type: "editReply", payload }); },
+      followUp: async (payload: unknown) => { replies.push({ type: "followUp", payload }); },
+    } as unknown as Interaction;
+
+    await handleInteraction(selectInteraction, service, silentLogger);
+    assert.equal(service.getQueue("g1").current?.identifier, historyEntries[0]!.track.identifier);
+  } finally {
+    db.close();
+  }
+});
+
+test("handlePrefixMessage handles !play, !skip, and !prev", async () => {
+  const { db, service } = createInMemoryMusicService();
+  try {
+    const sent: unknown[] = [];
+    const makeMessage = (content: string): Message =>
+      ({
+        content,
+        guildId: "g2",
+        channelId: "tc2",
+        author: { id: "u1", tag: "Alice#0001", bot: false },
+        member: { voice: { channelId: "vc-2" } },
+        reply: async (payload: unknown) => {
+          sent.push(payload);
+        },
+      }) as unknown as Message;
+
+    await handlePrefixMessage(makeMessage("!p https://youtu.be/first"), "!", service, silentLogger);
+    await handlePrefixMessage(makeMessage("!play https://youtu.be/second"), "!", service, silentLogger);
+    await handlePrefixMessage(makeMessage("!s"), "!", service, silentLogger);
+    assert.equal(service.getQueue("g2").current?.identifier, "second");
+
+    await handlePrefixMessage(makeMessage("!prev"), "!", service, silentLogger);
+    assert.equal(service.getQueue("g2").current?.identifier, "first");
+    assert.equal(sent.length, 4);
+  } finally {
+    db.close();
+  }
+});
+
+test("MuzakDatabase creates file-backed SQLite DB and reopens idempotently", () => {
+  const dir = mkdtempSync(join(tmpdir(), "muzak-db-test-"));
+  const dbPath = join(dir, "nested", "muzak.db");
+
+  try {
+    const db1 = new MuzakDatabase(dbPath);
+    const repo1 = new HistoryRepository(db1.db);
+    repo1.recordPlay("g1", makeTrack("persisted", { id: "u1", tag: "Alice" }));
+    db1.close();
+
+    // Reopen existing DB -> migrations stay idempotent and data persists
+    const db2 = new MuzakDatabase(dbPath);
+    const repo2 = new HistoryRepository(db2.db);
+    const recent = repo2.getRecent("g1", 5);
+    assert.equal(recent.length, 1);
+    assert.equal(recent[0]?.track.identifier, "persisted");
+    db2.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("lavalink-client ManagerUtils.buildTrack round-trips cleanly with lavalinkTrackToMusicTrack", () => {
+  const utils = new ManagerUtils();
+  const built = utils.buildTrack(
+    {
+      encoded: "QAAAjQIAJVJpY2sgQXN0bGV5IC0gTmV2ZXIgR29ubmEgR2l2ZSBZb3UgVXA=",
+      info: {
+        identifier: "dQw4w9WgXcQ",
+        isSeekable: true,
+        author: "Rick Astley",
+        length: 213_000,
+        isStream: false,
+        title: "Never Gonna Give You Up",
+        uri: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        artworkUrl: null,
+        isrc: null,
+        sourceName: "youtube",
+      },
+      pluginInfo: {},
+    },
+    { id: "u1", tag: "Alice#0001" },
+  );
+
+  const musicTrack = lavalinkTrackToMusicTrack(built);
+  assert.equal(musicTrack.identifier, "dQw4w9WgXcQ");
+  assert.equal(musicTrack.durationMs, 213_000);
+  assert.equal(musicTrack.requester.tag, "Alice#0001");
+  assert.equal(utils.isTrack(built), true);
+});

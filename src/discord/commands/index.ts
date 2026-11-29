@@ -1,0 +1,62 @@
+import {
+  REST,
+  Routes,
+  type ChatInputCommandInteraction,
+  type SlashCommandOptionsOnlyBuilder,
+} from "discord.js";
+import type { AppConfig } from "../../config.js";
+import type { MusicService } from "../../music/musicService.js";
+import type { Logger } from "../../utils/logger.js";
+import { clearCommand } from "./clear.js";
+import { historyCommand } from "./history.js";
+import { leaveCommand } from "./leave.js";
+import { pauseCommand } from "./pause.js";
+import { playCommand } from "./play.js";
+import { prevCommand } from "./prev.js";
+import { queueCommand } from "./queue.js";
+import { restartCommand } from "./restart.js";
+import { resumeCommand } from "./resume.js";
+import { seekCommand } from "./seek.js";
+import { skipCommand } from "./skip.js";
+
+export interface SlashCommand {
+  data: SlashCommandOptionsOnlyBuilder;
+  execute(interaction: ChatInputCommandInteraction, music: MusicService): Promise<void>;
+}
+
+export const ALL_COMMANDS: SlashCommand[] = [
+  playCommand,
+  pauseCommand,
+  resumeCommand,
+  skipCommand,
+  prevCommand,
+  restartCommand,
+  seekCommand,
+  clearCommand,
+  queueCommand,
+  historyCommand,
+  leaveCommand,
+];
+
+export const COMMAND_MAP = new Map<string, SlashCommand>(
+  ALL_COMMANDS.map((cmd) => [cmd.data.name, cmd]),
+);
+
+export async function registerSlashCommands(config: AppConfig, logger: Logger): Promise<void> {
+  const rest = new REST({ version: "10" }).setToken(config.discordToken);
+  const body = ALL_COMMANDS.map((cmd) => cmd.data.toJSON());
+
+  if (config.discordGuildId) {
+    await rest.put(
+      Routes.applicationGuildCommands(config.discordClientId, config.discordGuildId),
+      { body },
+    );
+    logger.info("Registered guild slash commands", {
+      guildId: config.discordGuildId,
+      count: body.length,
+    });
+  } else {
+    await rest.put(Routes.applicationCommands(config.discordClientId), { body });
+    logger.info("Registered global slash commands", { count: body.length });
+  }
+}

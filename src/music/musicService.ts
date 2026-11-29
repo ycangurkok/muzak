@@ -1,0 +1,578 @@
+import type { HistoryRepository } from "../db/historyRepository.js";
+import type { Logger } from "../utils/logger.js";
+import {
+  MusicError,
+  type ClearResult,
+  type GuildPlayerAdapter,
+  type HistoryEntry,
+  type HistoryQuery,
+  type LeaveResult,
+  type MusicTrack,
+  type PauseResult,
+  type PlayerManagerAdapter,
+  type PlayFromHistoryRequest,
+  type PlayRequest,
+  type PlayResult,
+  type PrevResult,
+  type QueueSnapshot,
+  type RestartResult,
+  type SeekRequest,
+  type SeekResult,
+  type SkipResult,
+  type TrackSearchResult,
+  type VoiceActionRequest,
+} from "../types/music.js";
+import { parseSeekTimestamp } from "./timestamp.js";
+import type { TrackCache } from "./trackCache.js";
+import { parseMusicQuery } from "./youtube.js";
+
+export interface MusicServiceDeps {
+  players: PlayerManagerAdapter;
+  history: HistoryRepository;
+  trackCache: TrackCache;
+  logger: Logger;
+}
+
+export class MusicService {
+  private readonly players: PlayerManagerAdapter;
+  private readonly history: HistoryRepository;
+  private readonly trackCache: TrackCache;
+  private readonly logger: Logger;
+  /** Per-guild SQLite row ID cursor when walking backward through persisted history via /prev */
+  private readonly dbHistoryCursor = new Map<string, number>();
+  /** Per-guild mutex chain to serialize queue mutations & playback transitions */
+  private readonly guildLocks = new Map<string, Promise<void>>();
+
+  constructor(deps: MusicServiceDeps) {
+    this.players = deps.players;
+    this.history = deps.history;
+    this.trackCache = deps.trackCache;
+    this.logger = deps.logger;
+  }
+
+  async play(req: PlayRequest): Promise<PlayResult> {
+    if (!req.voiceChannelId) {
+      throw new MusicError("NOT_IN_VOICE", "Join a voice channel before playing music.");
+    }
+
+    const trimmedQuery = req.query.trim();
+    if (!trimmedQuery) {
+      throw new MusicError("INVALID_QUERY", "Provide a YouTube link or search query.");
+    }
+
+    if (!this.players.hasUsableNode()) {
+      throw new MusicError(
+        "NO_LAVALINK_NODES",
+        "Audio engine (Lavalink) is not connected yet. Try again in a moment.",
+      );
+    }
+
+    const parsed = parseMusicQuery(trimmedQuery);
+    let player = this.players.getPlayer(req.guildId);
+    let createdNewPlayer = false;
+
+    if (player) {
+      const isBusy = player.playing || player.paused || player.currentTrack !== null;
+      if (player.connected && player.voiceChannelId && player.voiceChannelId !== req.voiceChannelId) {
+        if (isBusy) {
+          throw new MusicError(
+            "DIFFERENT_VOICE_CHANNEL",
+            "I'm already playing in another voice channel. Join my channel to add tracks.",
+          );
+        }
+      }
+      player.setTextChannel(req.textChannelId);
+    } else {
+      player = this.players.createPlayer({
+        guildId: req.guildId,
+        voiceChannelId: req.voiceChannelId,
+        textChannelId: req.textChannelId,
+      });
+      createdNewPlayer = true;
+    }
+
+    // Core low-latency optimization:
+    // Run voice channel connect/move and track resolution concurrently!
+    const connectTask = this.ensureConnected(player, req.voiceChannelId);
+
+    const cached = this.trackCache.get(parsed.cacheKey, req.requester);
+    let cacheHit = cached !== null;
+
+    const resolveTask: Promise<TrackSearchResult> = cached
+      ? Promise.resolve(cached)
+      : player.search(
+          parsed.normalizedQuery,
+          req.requester,
+          parsed.isUrl ? undefined : "ytsearch",
+        );
+
+    let searchResult: TrackSearchResult;
+    try {
+      const [, resolved] = await Promise.all([connectTask, resolveTask]);
+      searchResult = resolved;
+    } catch (error) {
+      if (createdNewPlayer) {
+        await player.destroy().catch(() => undefined);
+      }
+      throw error;
+    }
+
+    if (searchResult.loadType === "error") {
+      if (createdNewPlayer) {
+        await player.destroy().catch(() => undefined);
+      }
+      throw new MusicError(
+        "SEARCH_FAILED",
+        searchResult.exceptionMessage
+          ? `Failed to load track: ${searchResult.exceptionMessage}`
+          : "Failed to load track from YouTube.",
+      );
+    }
+
+    if (searchResult.loadType === "empty" || searchResult.tracks.length === 0) {
+      if (createdNewPlayer) {
+        await player.destroy().catch(() => undefined);
+      }
+      throw new MusicError("NO_RESULTS", `No results found for "${trimmedQuery}".`);
+    }
+
+    if (!cacheHit) {
+      this.trackCache.set(parsed.cacheKey, searchResult);
+    }
+
+    // Reset DB prev-step cursor since user is queuing fresh music
+    this.dbHistoryCursor.delete(req.guildId);
+
+    const isPlaylist = searchResult.loadType === "playlist" && searchResult.tracks.length > 1;
+    const tracksToAdd = isPlaylist ? searchResult.tracks : [searchResult.tracks[0]!];
+
+    return this.withGuildLock(req.guildId, async () => {
+      const wasIdle = !player.playing && !player.paused && player.currentTrack === null;
+      const positionBeforeAdd = player.upcomingTracks.length;
+      await player.enqueue(tracksToAdd);
+
+      if (wasIdle) {
+        await player.playNext();
+        return {
+          mode: isPlaylist ? "playlist" : "playing",
+          track: tracksToAdd[0]!,
+          addedCount: tracksToAdd.length,
+          playlistName: searchResult.playlistName,
+          queuePosition: 0,
+          startedPlayback: true,
+          cacheHit,
+        };
+      }
+
+      return {
+        mode: isPlaylist ? "playlist" : "queued",
+        track: tracksToAdd[0]!,
+        addedCount: tracksToAdd.length,
+        playlistName: searchResult.playlistName,
+        queuePosition: positionBeforeAdd + 1,
+        startedPlayback: false,
+        cacheHit,
+      };
+    });
+  }
+
+  async skip(req: VoiceActionRequest): Promise<SkipResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+
+      const current = player.currentTrack;
+      if (!current && !player.playing && !player.paused) {
+        throw new MusicError("NOTHING_PLAYING", "Nothing is currently playing.");
+      }
+
+      const skippedTrack = current!;
+      const nextTrack = player.upcomingTracks[0] ?? null;
+
+      this.dbHistoryCursor.delete(req.guildId);
+      await player.skip();
+
+      return {
+        skippedTrack,
+        nextTrack,
+      };
+    });
+  }
+
+  async prev(req: VoiceActionRequest): Promise<PrevResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+
+      let previousTrack = await player.shiftPrevious();
+      let fromDatabaseHistory = false;
+
+      if (!previousTrack) {
+        previousTrack = this.resolvePreviousFromDatabase(req.guildId, player.currentTrack);
+        fromDatabaseHistory = previousTrack !== null;
+      }
+
+      if (!previousTrack) {
+        throw new MusicError("NO_PREVIOUS_TRACK", "There is no previous song to go back to.");
+      }
+
+      const requeuedCurrent = player.currentTrack;
+      if (requeuedCurrent) {
+        // Put the currently playing song back at index 0 so /skip returns forward to it
+        await player.enqueue(requeuedCurrent, 0);
+      }
+
+      if (!player.connected && req.voiceChannelId) {
+        await player.connect();
+      }
+
+      await player.playTrackNow(previousTrack);
+
+      return {
+        track: previousTrack,
+        requeuedCurrent,
+        fromDatabaseHistory,
+      };
+    });
+  }
+
+  getQueue(guildId: string): QueueSnapshot {
+    const player = this.players.getPlayer(guildId);
+    if (!player) {
+      return {
+        current: null,
+        upcoming: [],
+        previous: [],
+        playing: false,
+        paused: false,
+      };
+    }
+
+    return {
+      current: player.currentTrack,
+      upcoming: [...player.upcomingTracks],
+      previous: [...player.previousTracks],
+      playing: player.playing,
+      paused: player.paused,
+    };
+  }
+
+  async leave(req: VoiceActionRequest): Promise<LeaveResult> {
+    const player = this.requireSameVoicePlayer(req);
+    const voiceChannelId = player.voiceChannelId;
+    this.dbHistoryCursor.delete(req.guildId);
+    await player.destroy();
+    return { voiceChannelId };
+  }
+
+  async clear(req: VoiceActionRequest): Promise<ClearResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const stoppedTrack = player.currentTrack;
+      const clearedCount = player.upcomingTracks.length;
+
+      if (!stoppedTrack && !player.playing && !player.paused && clearedCount === 0) {
+        throw new MusicError(
+          "NOTHING_PLAYING",
+          "Nothing is playing and the queue is already empty.",
+        );
+      }
+
+      this.dbHistoryCursor.delete(req.guildId);
+      await player.stopAndClear();
+
+      return {
+        stoppedTrack,
+        clearedCount,
+      };
+    });
+  }
+
+  async pause(req: VoiceActionRequest): Promise<PauseResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const current = player.currentTrack;
+
+      if (!current && !player.playing && !player.paused) {
+        throw new MusicError("NOTHING_PLAYING", "Nothing is currently playing.");
+      }
+      if (player.paused) {
+        throw new MusicError("ALREADY_PAUSED", "Playback is already paused. Use `/resume` to continue.");
+      }
+
+      await player.pause();
+      return {
+        track: current!,
+        paused: true,
+      };
+    });
+  }
+
+  async resume(req: VoiceActionRequest): Promise<PauseResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const current = player.currentTrack;
+
+      if (!current && !player.playing && !player.paused) {
+        throw new MusicError("NOTHING_PLAYING", "Nothing is currently playing.");
+      }
+      if (!player.paused) {
+        throw new MusicError("NOT_PAUSED", "Playback is not paused.");
+      }
+
+      await player.resume();
+      return {
+        track: current!,
+        paused: false,
+      };
+    });
+  }
+
+  async togglePause(req: VoiceActionRequest): Promise<PauseResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const current = player.currentTrack;
+
+      if (!current && !player.playing && !player.paused) {
+        throw new MusicError("NOTHING_PLAYING", "Nothing is currently playing.");
+      }
+
+      if (player.paused) {
+        await player.resume();
+        return { track: current!, paused: false };
+      }
+
+      await player.pause();
+      return { track: current!, paused: true };
+    });
+  }
+
+  async restart(req: VoiceActionRequest): Promise<RestartResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const current = player.currentTrack;
+
+      if (!current && !player.playing && !player.paused) {
+        throw new MusicError("NOTHING_PLAYING", "Nothing is currently playing.");
+      }
+
+      const track = current!;
+      if (!track.isSeekable || track.isStream) {
+        throw new MusicError("TRACK_NOT_SEEKABLE", "This track is a live stream and cannot be restarted.");
+      }
+
+      await player.seek(0);
+      let resumed = false;
+      if (player.paused) {
+        await player.resume();
+        resumed = true;
+      }
+
+      return { track, resumed };
+    });
+  }
+
+  async seek(req: SeekRequest): Promise<SeekResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const current = player.currentTrack;
+
+      if (!current && !player.playing && !player.paused) {
+        throw new MusicError("NOTHING_PLAYING", "Nothing is currently playing.");
+      }
+
+      const track = current!;
+      if (!track.isSeekable || track.isStream) {
+        throw new MusicError("TRACK_NOT_SEEKABLE", "This track cannot be seeked.");
+      }
+
+      const positionMs = parseSeekTimestamp(req.timestamp, track.durationMs);
+      await player.seek(positionMs);
+
+      return { track, positionMs };
+    });
+  }
+
+  getHistory(query: HistoryQuery): HistoryEntry[] {
+    const limit = Math.max(1, Math.min(25, Math.floor(query.limit ?? 10)));
+    const records = query.requesterId
+      ? this.history.getByRequester(query.guildId, query.requesterId, limit)
+      : this.history.getRecent(query.guildId, limit);
+
+    return records.map((record) => ({
+      id: record.id,
+      track: record.track,
+      playedAt: record.playedAt,
+    }));
+  }
+
+  async playFromHistory(req: PlayFromHistoryRequest): Promise<PlayResult> {
+    if (!req.voiceChannelId) {
+      throw new MusicError("NOT_IN_VOICE", "Join a voice channel before playing music.");
+    }
+
+    if (!this.players.hasUsableNode()) {
+      throw new MusicError(
+        "NO_LAVALINK_NODES",
+        "Audio engine (Lavalink) is not connected yet. Try again in a moment.",
+      );
+    }
+
+    const record = this.history.getById(req.guildId, req.historyId);
+    if (!record) {
+      throw new MusicError("HISTORY_NOT_FOUND", "That track could not be found in playback history.");
+    }
+
+    const trackToPlay: MusicTrack = {
+      ...record.track,
+      requester: { ...req.requester },
+    };
+
+    let player = this.players.getPlayer(req.guildId);
+    if (player) {
+      const isBusy = player.playing || player.paused || player.currentTrack !== null;
+      if (player.connected && player.voiceChannelId && player.voiceChannelId !== req.voiceChannelId) {
+        if (isBusy) {
+          throw new MusicError(
+            "DIFFERENT_VOICE_CHANNEL",
+            "I'm already playing in another voice channel. Join my channel to add tracks.",
+          );
+        }
+      }
+      player.setTextChannel(req.textChannelId);
+    } else {
+      player = this.players.createPlayer({
+        guildId: req.guildId,
+        voiceChannelId: req.voiceChannelId,
+        textChannelId: req.textChannelId,
+      });
+    }
+
+    await this.ensureConnected(player, req.voiceChannelId);
+    this.dbHistoryCursor.delete(req.guildId);
+
+    return this.withGuildLock(req.guildId, async () => {
+      const wasIdle = !player.playing && !player.paused && player.currentTrack === null;
+      const positionBeforeAdd = player.upcomingTracks.length;
+      await player.enqueue(trackToPlay);
+
+      if (wasIdle) {
+        await player.playNext();
+        return {
+          mode: "playing",
+          track: trackToPlay,
+          addedCount: 1,
+          playlistName: null,
+          queuePosition: 0,
+          startedPlayback: true,
+          cacheHit: true,
+        };
+      }
+
+      return {
+        mode: "queued",
+        track: trackToPlay,
+        addedCount: 1,
+        playlistName: null,
+        queuePosition: positionBeforeAdd + 1,
+        startedPlayback: false,
+        cacheHit: true,
+      };
+    });
+  }
+
+  recordTrackStarted(guildId: string, track: MusicTrack): void {
+    try {
+      this.history.recordPlay(guildId, track);
+    } catch (error) {
+      this.logger.error("Failed to persist track play history", {
+        guildId,
+        title: track.title,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private async ensureConnected(
+    player: GuildPlayerAdapter,
+    targetVoiceChannelId: string,
+  ): Promise<void> {
+    if (!player.connected) {
+      if (player.voiceChannelId && player.voiceChannelId !== targetVoiceChannelId) {
+        await player.setVoiceChannel(targetVoiceChannelId);
+      } else {
+        await player.connect();
+      }
+      return;
+    }
+
+    if (player.voiceChannelId !== targetVoiceChannelId) {
+      await player.setVoiceChannel(targetVoiceChannelId);
+    }
+  }
+
+  private requireSameVoicePlayer(req: VoiceActionRequest): GuildPlayerAdapter {
+    if (!req.voiceChannelId) {
+      throw new MusicError("NOT_IN_VOICE", "Join a voice channel to control playback.");
+    }
+
+    const player = this.players.getPlayer(req.guildId);
+    if (!player) {
+      throw new MusicError("NO_PLAYER", "I'm not currently in a voice channel.");
+    }
+
+    if (player.voiceChannelId && player.voiceChannelId !== req.voiceChannelId) {
+      throw new MusicError(
+        "DIFFERENT_VOICE_CHANNEL",
+        "You must be in the same voice channel as me to use this command.",
+      );
+    }
+
+    return player;
+  }
+
+  private resolvePreviousFromDatabase(
+    guildId: string,
+    currentTrack: MusicTrack | null,
+  ): MusicTrack | null {
+    const cursor = this.dbHistoryCursor.get(guildId);
+    const records =
+      cursor !== undefined
+        ? this.history.getOlderThan(guildId, cursor, 10)
+        : this.history.getRecent(guildId, 10);
+
+    if (records.length === 0) return null;
+
+    // On first DB step back, skip the newest row if it is the track currently playing
+    let candidate = records[0]!;
+    if (
+      cursor === undefined &&
+      currentTrack &&
+      candidate.track.identifier === currentTrack.identifier
+    ) {
+      if (records.length < 2) return null;
+      candidate = records[1]!;
+    }
+
+    this.dbHistoryCursor.set(guildId, candidate.id);
+    return candidate.track;
+  }
+
+  private async withGuildLock<T>(guildId: string, fn: () => Promise<T>): Promise<T> {
+    const prior = this.guildLocks.get(guildId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prior.then(() => next);
+    this.guildLocks.set(guildId, tail);
+
+    await prior;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.guildLocks.get(guildId) === tail) {
+        this.guildLocks.delete(guildId);
+      }
+    }
+  }
+}

@@ -1,0 +1,61 @@
+services:
+  yt-cipher:
+    image: ghcr.io/kikkia/yt-cipher:master
+    container_name: muzak-yt-cipher
+    restart: unless-stopped
+    environment:
+      API_TOKEN: ${YT_CIPHER_TOKEN:-muzak-yt-cipher-token}
+      OVERRIDE_SCRIPT_VARIANT: IAS
+    networks:
+      - muzak-net
+
+  lavalink:
+    image: ghcr.io/lavalink-devs/lavalink:4
+    container_name: muzak-lavalink
+    restart: unless-stopped
+    depends_on:
+      - yt-cipher
+    environment:
+      _JAVA_OPTIONS: "-Xmx512M"
+      SERVER_PORT: 2333
+      LAVALINK_SERVER_PASSWORD: ${LAVALINK_PASSWORD:-youshallnotpass}
+      YT_CIPHER_TOKEN: ${YT_CIPHER_TOKEN:-muzak-yt-cipher-token}
+    volumes:
+      - ./lavalink/application.yml:/opt/Lavalink/application.yml:ro
+    networks:
+      - muzak-net
+    ports:
+      - "127.0.0.1:2333:2333"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- --header='Authorization: ${LAVALINK_PASSWORD:-youshallnotpass}' http://localhost:2333/version || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: muzak-bot
+    restart: unless-stopped
+    depends_on:
+      lavalink:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      LAVALINK_HOST: lavalink
+      LAVALINK_PORT: 2333
+      DATABASE_PATH: /app/data/muzak.db
+    volumes:
+      - muzak-data:/app/data
+    networks:
+      - muzak-net
+
+networks:
+  muzak-net:
+    driver: bridge
+
+volumes:
+  muzak-data:

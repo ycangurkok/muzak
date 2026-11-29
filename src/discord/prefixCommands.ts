@@ -1,4 +1,4 @@
-import type { Message } from "discord.js";
+import type { Message, MessageReplyOptions } from "discord.js";
 import { MusicError, type LoopMode } from "../types/music.js";
 import type { MusicService } from "../music/musicService.js";
 import type { Logger } from "../utils/logger.js";
@@ -41,6 +41,21 @@ export function parsePrefixMessage(content: string, prefix: string): ParsedPrefi
   };
 }
 
+async function sendReply(message: Message, payload: MessageReplyOptions): Promise<void> {
+  try {
+    await message.reply(payload);
+  } catch (replyErr) {
+    if ("send" in message.channel && typeof message.channel.send === "function") {
+      await message.channel.send({
+        embeds: payload.embeds,
+        components: payload.components,
+      });
+      return;
+    }
+    throw replyErr;
+  }
+}
+
 export async function handlePrefixMessage(
   message: Message,
   prefix: string,
@@ -52,7 +67,14 @@ export async function handlePrefixMessage(
   const parsed = parsePrefixMessage(message.content, prefix);
   if (!parsed) return;
 
+  const startedAt = performance.now();
   const voiceChannelId = message.member?.voice?.channelId ?? null;
+
+  logger.info("Received prefix command", {
+    command: parsed.command,
+    guildId: message.guildId,
+    user: message.author.tag,
+  });
 
   try {
     switch (parsed.command) {
@@ -68,11 +90,14 @@ export async function handlePrefixMessage(
             tag: message.author.tag,
           },
         });
-        await message.reply({
+        const queue = music.getQueue(message.guildId);
+        await sendReply(message, {
           embeds: [buildPlayResultEmbed(result)],
-          components: result.startedPlayback ? [buildPlayerControlsRow(false)] : [],
+          components: result.startedPlayback
+            ? [buildPlayerControlsRow(false, queue.loopMode)]
+            : [],
         });
-        return;
+        break;
       }
 
       case "pause": {
@@ -80,11 +105,12 @@ export async function handlePrefixMessage(
           guildId: message.guildId,
           voiceChannelId,
         });
-        await message.reply({
+        const queue = music.getQueue(message.guildId);
+        await sendReply(message, {
           embeds: [buildPauseEmbed(result)],
-          components: [buildPlayerControlsRow(true)],
+          components: [buildPlayerControlsRow(true, queue.loopMode)],
         });
-        return;
+        break;
       }
 
       case "resume":
@@ -93,11 +119,12 @@ export async function handlePrefixMessage(
           guildId: message.guildId,
           voiceChannelId,
         });
-        await message.reply({
+        const queue = music.getQueue(message.guildId);
+        await sendReply(message, {
           embeds: [buildPauseEmbed(result)],
-          components: [buildPlayerControlsRow(false)],
+          components: [buildPlayerControlsRow(false, queue.loopMode)],
         });
-        return;
+        break;
       }
 
       case "skip":
@@ -107,11 +134,12 @@ export async function handlePrefixMessage(
           guildId: message.guildId,
           voiceChannelId,
         });
-        await message.reply({
+        const queue = music.getQueue(message.guildId);
+        await sendReply(message, {
           embeds: [buildSkipEmbed(result)],
-          components: result.nextTrack ? [buildPlayerControlsRow(false)] : [],
+          components: result.nextTrack ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
         });
-        return;
+        break;
       }
 
       case "prev":
@@ -122,11 +150,12 @@ export async function handlePrefixMessage(
           guildId: message.guildId,
           voiceChannelId,
         });
-        await message.reply({
+        const queue = music.getQueue(message.guildId);
+        await sendReply(message, {
           embeds: [buildPrevEmbed(result)],
-          components: [buildPlayerControlsRow(false)],
+          components: [buildPlayerControlsRow(false, queue.loopMode)],
         });
-        return;
+        break;
       }
 
       case "restart": {
@@ -134,11 +163,12 @@ export async function handlePrefixMessage(
           guildId: message.guildId,
           voiceChannelId,
         });
-        await message.reply({
+        const queue = music.getQueue(message.guildId);
+        await sendReply(message, {
           embeds: [buildRestartEmbed(result)],
-          components: [buildPlayerControlsRow(false)],
+          components: [buildPlayerControlsRow(false, queue.loopMode)],
         });
-        return;
+        break;
       }
 
       case "seek": {
@@ -148,11 +178,11 @@ export async function handlePrefixMessage(
           timestamp: parsed.args,
         });
         const queue = music.getQueue(message.guildId);
-        await message.reply({
+        await sendReply(message, {
           embeds: [buildSeekEmbed(result)],
           components: [buildPlayerControlsRow(queue.paused, queue.loopMode)],
         });
-        return;
+        break;
       }
 
       case "loop":
@@ -165,11 +195,11 @@ export async function handlePrefixMessage(
           mode,
         });
         const queue = music.getQueue(message.guildId);
-        await message.reply({
+        await sendReply(message, {
           embeds: [buildLoopEmbed(result)],
           components: [buildPlayerControlsRow(queue.paused, result.mode)],
         });
-        return;
+        break;
       }
 
       case "shuffle":
@@ -179,11 +209,11 @@ export async function handlePrefixMessage(
           voiceChannelId,
         });
         const queue = music.getQueue(message.guildId);
-        await message.reply({
+        await sendReply(message, {
           embeds: [buildShuffleEmbed(result)],
           components: [buildPlayerControlsRow(queue.paused, queue.loopMode)],
         });
-        return;
+        break;
       }
 
       case "clear":
@@ -192,27 +222,27 @@ export async function handlePrefixMessage(
           guildId: message.guildId,
           voiceChannelId,
         });
-        await message.reply({
+        await sendReply(message, {
           embeds: [buildClearEmbed(result)],
         });
-        return;
+        break;
       }
 
       case "history":
       case "h": {
         const entries = music.getHistory({ guildId: message.guildId, limit: 10 });
-        await message.reply({
+        await sendReply(message, {
           embeds: [buildHistoryEmbed(entries)],
           components: entries.length > 0 ? [buildHistorySelectRow(entries)] : [],
         });
-        return;
+        break;
       }
 
       case "queue":
       case "q": {
         const snapshot = music.getQueue(message.guildId);
-        await message.reply({ embeds: [buildQueueEmbed(snapshot)] });
-        return;
+        await sendReply(message, { embeds: [buildQueueEmbed(snapshot)] });
+        break;
       }
 
       case "leave":
@@ -222,29 +252,42 @@ export async function handlePrefixMessage(
           guildId: message.guildId,
           voiceChannelId,
         });
-        await message.reply({
+        await sendReply(message, {
           embeds: [buildInfoEmbed("Disconnected from the voice channel.")],
         });
-        return;
+        break;
       }
 
       default:
         return;
     }
+
+    logger.info("Completed prefix command", {
+      command: parsed.command,
+      elapsedMs: Math.round(performance.now() - startedAt),
+    });
   } catch (error) {
     const isKnown = error instanceof MusicError;
     const text = isKnown
       ? error.message
       : "An unexpected error occurred while processing your command.";
 
-    if (!isKnown) {
+    if (isKnown) {
+      logger.info("Handled prefix music error", {
+        command: parsed.command,
+        code: error.code,
+        message: error.message,
+        elapsedMs: Math.round(performance.now() - startedAt),
+      });
+    } else {
       logger.error("Unhandled prefix command error", {
         command: parsed.command,
         error: error instanceof Error ? error.stack ?? error.message : String(error),
+        elapsedMs: Math.round(performance.now() - startedAt),
       });
     }
 
-    await message.reply({ embeds: [buildErrorEmbed(text)] }).catch(() => undefined);
+    await sendReply(message, { embeds: [buildErrorEmbed(text)] }).catch(() => undefined);
   }
 }
 

@@ -5,6 +5,7 @@ import {
   isSpotifyUrl,
   parseSpotifyUrl,
   pickBestMatchingTrack,
+  resolveSpotifyTrackWithSearch,
   SpotifyMetadataResolver,
   type FetchLike,
 } from "../src/music/spotify.js";
@@ -239,7 +240,7 @@ test("SpotifyMetadataResolver resolves single tracks, playlists, albums, and sho
   assert.ok(requestedUrls.some((u) => u.includes("/embed/track/4cOdK2wGLETKBW3PvgPWqT")));
 });
 
-test("pickBestMatchingTrack prefers duration + author/title match and buildSpotifySearchQuery cleans Unknown Artist", () => {
+test("pickBestMatchingTrack enforces strict title + artist parity and buildSpotifySearchQuery formats PrimaryArtist - Title", () => {
   const target = {
     identifier: "sp1",
     title: "One More Time",
@@ -249,7 +250,15 @@ test("pickBestMatchingTrack prefers duration + author/title match and buildSpoti
     artworkUrl: null,
   };
 
-  assert.equal(buildSpotifySearchQuery(target), "One More Time Daft Punk");
+  assert.equal(buildSpotifySearchQuery(target), "Daft Punk - One More Time");
+  assert.equal(
+    buildSpotifySearchQuery({
+      ...target,
+      title: "Teardrop",
+      author: "Massive Attack, Elizabeth Fraser",
+    }),
+    "Massive Attack - Teardrop",
+  );
   assert.equal(
     buildSpotifySearchQuery({ ...target, author: "Unknown Artist" }),
     "One More Time",
@@ -259,4 +268,115 @@ test("pickBestMatchingTrack prefers duration + author/title match and buildSpoti
   const rightOfficial = makeCandidate("good", "One More Time", "Daft Punk", 320_400);
   const picked = pickBestMatchingTrack([wrongCover, rightOfficial], target);
   assert.equal(picked?.identifier, "good");
+});
+
+test("pickBestMatchingTrack regression: Teardrop by Massive Attack never matches Release - Topic or other artists", () => {
+  const teardropMeta = {
+    identifier: "67Hna13dNDkZvBpTXRIaOJ",
+    title: "Teardrop",
+    author: "Massive Attack, Elizabeth Fraser",
+    durationMs: 330_773,
+    uri: "https://open.spotify.com/track/67Hna13dNDkZvBpTXRIaOJ",
+    artworkUrl: null,
+  };
+
+  const wrongReleaseTopic = makeCandidate("lRn5clxpAqw", "Teardrop", "Release - Topic", 316_000);
+  const wrongSimpleMinds = makeCandidate("ItrMML_yO80", "Teardrop", "Simple Minds", 334_000);
+  const wrongCover = makeCandidate(
+    "GPTY6l_PX5k",
+    "AURORA covers Massive Attack 'Teardrop' for Like A Version",
+    "triple j",
+    230_000,
+  );
+  const wrongArtistWithCredit = makeCandidate(
+    "e6ChH7rEhUY",
+    "Teardrop (Massive Attack)",
+    "Junior Rodriguez",
+    206_000,
+  );
+  const realMassiveAttack = makeCandidate(
+    "Tb0MC0jFv6M",
+    "Teardrop (feat. Elizabeth Fraser)",
+    "Massive Attack",
+    331_000,
+  );
+
+  const chosen = pickBestMatchingTrack(
+    [wrongReleaseTopic, wrongSimpleMinds, wrongCover, wrongArtistWithCredit, realMassiveAttack],
+    teardropMeta,
+  );
+  assert.equal(chosen?.identifier, "Tb0MC0jFv6M");
+
+  // Strict parity gate: if no candidate matches both title AND artist, return null
+  const rejected = pickBestMatchingTrack([wrongReleaseTopic, wrongSimpleMinds], teardropMeta);
+  assert.equal(rejected, null);
+});
+
+test("pickBestMatchingTrack normalizes diacritics, - Topic, and VEVO channels", () => {
+  const bjork = pickBestMatchingTrack(
+    [makeCandidate("b1", "Joga", "Bjork - Topic", 305_000)],
+    {
+      identifier: "bj1",
+      title: "Jóga",
+      author: "Björk",
+      durationMs: 305_000,
+      uri: "https://open.spotify.com/track/bj1",
+      artworkUrl: null,
+    },
+  );
+  assert.equal(bjork?.identifier, "b1");
+
+  const vevo = pickBestMatchingTrack(
+    [makeCandidate("r1", "Never Gonna Give You Up (Official Video)", "RickAstleyVEVO", 213_000)],
+    {
+      identifier: "ra1",
+      title: "Never Gonna Give You Up",
+      author: "Rick Astley",
+      durationMs: 213_573,
+      uri: "https://open.spotify.com/track/ra1",
+      artworkUrl: null,
+    },
+  );
+  assert.equal(vevo?.identifier, "r1");
+});
+
+test("resolveSpotifyTrackWithSearch falls back from ytmsearch when ytmsearch only has wrong artists", async () => {
+  const calls: string[] = [];
+  const item = {
+    identifier: "67Hna13dNDkZvBpTXRIaOJ",
+    title: "Teardrop",
+    author: "Massive Attack, Elizabeth Fraser",
+    durationMs: 330_773,
+    uri: "https://open.spotify.com/track/67Hna13dNDkZvBpTXRIaOJ",
+    artworkUrl: "https://img.example/mezzanine.jpg",
+  };
+
+  const matched = await resolveSpotifyTrackWithSearch(
+    async (query, _requester, source) => {
+      calls.push(`${source}:${query}`);
+      if (source === "ytmsearch") {
+        return {
+          loadType: "search",
+          tracks: [makeCandidate("lRn5clxpAqw", "Teardrop", "Release - Topic", 316_000)],
+          playlistName: null,
+          exceptionMessage: null,
+        };
+      }
+      return {
+        loadType: "search",
+        tracks: [makeCandidate("3h-JYx76QNM", "Teardrop", "Massive Attack", 331_000)],
+        playlistName: null,
+        exceptionMessage: null,
+      };
+    },
+    item,
+    { id: "u1", tag: "Alice" },
+  );
+
+  assert.equal(matched?.identifier, "3h-JYx76QNM");
+  assert.equal(matched?.artworkUrl, "https://img.example/mezzanine.jpg");
+  assert.deepEqual(calls, [
+    "ytmsearch:Massive Attack - Teardrop",
+    "ytsearch:Massive Attack - Teardrop",
+  ]);
 });

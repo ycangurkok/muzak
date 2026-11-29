@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ManagerUtils } from "lavalink-client";
+import { ManagerUtils, type Player } from "lavalink-client";
 import type { Interaction, Message } from "discord.js";
 import { MuzakDatabase } from "../src/db/database.js";
 import { HistoryRepository } from "../src/db/historyRepository.js";
@@ -481,4 +481,87 @@ test("toLavalinkTrack builds lazy UnresolvedTrack for encoded-less Spotify playl
   assert.equal(roundTripped.encoded, "");
   assert.equal(roundTripped.title, "One More Time");
   assert.equal(roundTripped.uri, "https://open.spotify.com/track/0DiWol3AO6WpXZgp0goxAV");
+});
+
+test("lazy UnresolvedTrack.resolve() enforces strict title + artist parity (Teardrop by Massive Attack)", async () => {
+  const utils = new ManagerUtils();
+  const lazyTeardrop: MusicTrack = {
+    encoded: "",
+    identifier: "67Hna13dNDkZvBpTXRIaOJ",
+    title: "Teardrop",
+    author: "Massive Attack, Elizabeth Fraser",
+    uri: "https://open.spotify.com/track/67Hna13dNDkZvBpTXRIaOJ",
+    durationMs: 330_773,
+    artworkUrl: null,
+    isStream: false,
+    isSeekable: true,
+    sourceName: "spotify",
+    requester: { id: "u1", tag: "Alice#0001" },
+  };
+
+  const built = toLavalinkTrack({ utils }, lazyTeardrop);
+  assert.equal(utils.isUnresolvedTrack(built), true);
+  if (!utils.isUnresolvedTrack(built)) {
+    assert.fail("Expected UnresolvedTrack");
+  }
+
+  const fakePlayer = {
+    LavalinkManager: { utils },
+    search: async (query: { query: string; source?: string }, requester: unknown) => {
+      const wrongRelease = utils.buildTrack(
+        {
+          encoded: "enc-wrong",
+          info: {
+            identifier: "lRn5clxpAqw",
+            isSeekable: true,
+            author: "Release - Topic",
+            length: 316_000,
+            isStream: false,
+            title: "Teardrop",
+            uri: "https://www.youtube.com/watch?v=lRn5clxpAqw",
+            artworkUrl: null,
+            isrc: null,
+            sourceName: "youtube",
+          },
+          pluginInfo: {},
+        },
+        requester,
+      );
+      const rightMassiveAttack = utils.buildTrack(
+        {
+          encoded: "enc-right",
+          info: {
+            identifier: "Tb0MC0jFv6M",
+            isSeekable: true,
+            author: "Massive Attack",
+            length: 331_000,
+            isStream: false,
+            title: "Teardrop (feat. Elizabeth Fraser)",
+            uri: "https://www.youtube.com/watch?v=Tb0MC0jFv6M",
+            artworkUrl: null,
+            isrc: null,
+            sourceName: "youtube",
+          },
+          pluginInfo: {},
+        },
+        requester,
+      );
+      assert.equal(query.query, "Massive Attack - Teardrop");
+      return {
+        loadType: "search",
+        exception: null,
+        pluginInfo: {},
+        playlist: null,
+        tracks: [wrongRelease, rightMassiveAttack],
+      };
+    },
+  } as unknown as Player;
+
+  await built.resolve(fakePlayer);
+
+  assert.equal(utils.isTrack(built), true);
+  assert.equal(utils.isUnresolvedTrack(built), false);
+  assert.equal(built.info.identifier, "Tb0MC0jFv6M");
+  assert.equal(built.info.author, "Massive Attack");
+  assert.equal(built.encoded, "enc-right");
 });

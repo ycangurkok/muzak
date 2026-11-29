@@ -27,14 +27,20 @@ const silentLogger: Logger = {
 function makeTrack(
   id: string,
   requester: TrackRequesterInfo = { id: "u1", tag: "Alice" },
-  opts?: { durationMs?: number; isStream?: boolean; isSeekable?: boolean },
+  opts?: {
+    title?: string;
+    author?: string;
+    durationMs?: number;
+    isStream?: boolean;
+    isSeekable?: boolean;
+  },
 ): MusicTrack {
   const isStream = opts?.isStream ?? false;
   return {
     encoded: `enc-${id}`,
     identifier: id,
-    title: `Song ${id}`,
-    author: "Test Artist",
+    title: opts?.title ?? `Song ${id}`,
+    author: opts?.author ?? "Test Artist",
     uri: `https://www.youtube.com/watch?v=${id}`,
     durationMs: opts?.durationMs ?? 210_000,
     artworkUrl: null,
@@ -1092,8 +1098,16 @@ test("Spotify single track & playlist links resolve in parallel, fallback ytsear
         return {
           loadType: "search",
           tracks: [
-            makeTrack("yt-wrong", requester, { durationMs: 120_000 }),
-            makeTrack("yt-m83", requester, { durationMs: 243_200 }),
+            makeTrack("yt-wrong", requester, {
+              title: "Midnight City",
+              author: "Different Artist",
+              durationMs: 243_000,
+            }),
+            makeTrack("yt-m83", requester, {
+              title: "Midnight City",
+              author: "M83",
+              durationMs: 243_200,
+            }),
           ],
           playlistName: null,
           exceptionMessage: null,
@@ -1102,7 +1116,13 @@ test("Spotify single track & playlist links resolve in parallel, fallback ytsear
       if (query.includes("Nightcall")) {
         return {
           loadType: "search",
-          tracks: [makeTrack("yt-nightcall", requester, { durationMs: 258_000 })],
+          tracks: [
+            makeTrack("yt-nightcall", requester, {
+              title: "Nightcall",
+              author: "Kavinsky",
+              durationMs: 258_000,
+            }),
+          ],
           playlistName: null,
           exceptionMessage: null,
         };
@@ -1231,7 +1251,13 @@ test("Spotify uses LavaSrc directly when enabled and falls back to embed resolve
       assert.equal(source, "ytmsearch");
       return {
         loadType: "search",
-        tracks: [makeTrack("embed-fallback", requester, { durationMs: 200_000 })],
+        tracks: [
+          makeTrack("embed-fallback", requester, {
+            title: "Fallback Song",
+            author: "Artist",
+            durationMs: 200_000,
+          }),
+        ],
         playlistName: null,
         exceptionMessage: null,
       };

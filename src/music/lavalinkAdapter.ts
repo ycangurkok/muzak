@@ -1,5 +1,7 @@
 import {
   LavalinkManager,
+  TrackSymbol,
+  UnresolvedTrackSymbol,
   type LavalinkTrack,
   type Player,
   type RepeatMode,
@@ -20,6 +22,11 @@ import type {
   TrackRequesterInfo,
   TrackSearchResult,
 } from "../types/music.js";
+import {
+  resolveSpotifyTrackWithSearch,
+  type SpotifyTrackMeta,
+  type TrackSearchFn,
+} from "./spotify.js";
 
 function repeatModeToLoopMode(mode: RepeatMode): LoopMode {
   if (mode === "track") return "single";
@@ -100,6 +107,51 @@ export function toLavalinkTrack(
         url: track.uri,
       };
     }
+
+    const targetMeta: SpotifyTrackMeta = {
+      identifier: track.identifier,
+      title: track.title,
+      author: track.author,
+      durationMs: track.durationMs,
+      uri: track.uri,
+      artworkUrl: track.artworkUrl,
+    };
+    const requester = { ...track.requester };
+
+    unresolved.resolve = async (player: Player): Promise<void> => {
+      const searchFn: TrackSearchFn = async (query, req, source) => {
+        const res = await player.search(
+          source ? { query, source: source as SearchPlatform } : { query },
+          req,
+          false,
+        );
+        return {
+          loadType: res.loadType as SearchLoadType,
+          tracks: res.tracks.map(lavalinkTrackToMusicTrack),
+          playlistName: res.playlist?.name ?? null,
+          exceptionMessage: res.exception?.message ?? null,
+        };
+      };
+
+      const matched = await resolveSpotifyTrackWithSearch(searchFn, targetMeta, requester);
+      if (!matched) {
+        throw new Error(
+          `No matching YouTube track found for "${targetMeta.title}" by ${targetMeta.author}`,
+        );
+      }
+
+      const resolvedTrack = toLavalinkTrack(player.LavalinkManager ?? manager, matched) as Track;
+      for (const prop of Object.getOwnPropertyNames(unresolved)) {
+        delete (unresolved as unknown as Record<string, unknown>)[prop];
+      }
+      delete (unresolved as unknown as Record<symbol, unknown>)[UnresolvedTrackSymbol];
+      Object.defineProperty(unresolved, TrackSymbol, {
+        configurable: true,
+        value: true,
+      });
+      Object.assign(unresolved, resolvedTrack);
+    };
+
     return unresolved;
   }
 

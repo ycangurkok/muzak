@@ -28,9 +28,8 @@ import {
   type VoiceActionRequest,
 } from "../types/music.js";
 import {
-  buildSpotifySearchQuery,
   parseSpotifyUrl,
-  pickBestMatchingTrack,
+  resolveSpotifyTrackWithSearch,
   SpotifyMetadataResolver,
   type ParsedSpotifyUrl,
   type SpotifyTrackMeta,
@@ -628,33 +627,20 @@ export class MusicService {
     item: SpotifyTrackMeta,
     requester: TrackRequesterInfo,
   ): Promise<MusicTrack> {
-    const query = buildSpotifySearchQuery(item);
-    let result = await player.search(query, requester, "ytmsearch");
+    const matched = await resolveSpotifyTrackWithSearch(
+      (query, req, source) => player.search(query, req, source),
+      item,
+      requester,
+    );
 
-    if (
-      result.loadType === "error" ||
-      result.loadType === "empty" ||
-      result.tracks.length === 0
-    ) {
-      result = await player.search(query, requester, "ytsearch");
-    }
-
-    const best =
-      result.loadType === "error" || result.loadType === "empty"
-        ? null
-        : pickBestMatchingTrack(result.tracks, item);
-
-    if (!best) {
+    if (!matched) {
       throw new MusicError(
         "NO_RESULTS",
-        `Could not find a playable audio stream for "${item.title}" by ${item.author}.`,
+        `Could not find a matching stream for "${item.title}" by ${item.author}.`,
       );
     }
 
-    return {
-      ...best,
-      artworkUrl: best.artworkUrl ?? item.artworkUrl,
-    };
+    return matched;
   }
 
   private async ensureConnected(

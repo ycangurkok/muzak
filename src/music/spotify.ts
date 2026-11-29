@@ -1,4 +1,9 @@
-import { MusicError, type MusicTrack } from "../types/music.js";
+import {
+  MusicError,
+  type MusicTrack,
+  type TrackRequesterInfo,
+  type TrackSearchResult,
+} from "../types/music.js";
 
 export type SpotifyEntityType = "track" | "playlist" | "album";
 
@@ -37,7 +42,28 @@ const NEXT_DATA_RE =
   /<script\s+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i;
 
 const DURATION_TOLERANCE_MS = 3_000;
+const WIDE_DURATION_TOLERANCE_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 10_000;
+
+const UNWANTED_VARIANTS = [
+  "cover",
+  "karaoke",
+  "instrumental",
+  "sped up",
+  "slowed",
+  "nightcore",
+  "8d audio",
+  "tribute",
+  "piano version",
+  "acoustic",
+  "8 bit",
+  "remix",
+  "live",
+];
+
+const NOISE_BRACKET_RE =
+  /\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with|official\s*(?:music\s*)?(?:video|audio|visualizer)|lyrics?|lyric\s*video|audio|remaster(?:ed)?(?:\s*\d{4})?|hq|hd|explicit|clean|album\s*version|single\s*version|radio\s*edit|bonus\s*track)[^\)\]]*[\)\]]/gi;
+const NOISE_FEAT_TRAIL_RE = /\s+(?:feat\.?|ft\.?)\s+.+$/i;
 
 function normalizeSpaces(value: string): string {
   return value.replace(/\s+/g, " ").trim();
@@ -122,13 +148,64 @@ export function parseSpotifyUrl(input: string): ParsedSpotifyUrl | null {
   };
 }
 
+function normalizeText(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stripCoreTitleNoise(value: string): string {
+  let cleaned = value;
+  // Iteratively strip trailing/nested noise tags like "(Remastered 2006) (feat. Shara Nelson)"
+  for (let i = 0; i < 3; i += 1) {
+    const next = cleaned.replace(NOISE_BRACKET_RE, "");
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  cleaned = cleaned.replace(NOISE_FEAT_TRAIL_RE, "");
+  return normalizeText(cleaned);
+}
+
+function normalizeChannelAuthor(value: string): string {
+  const stripped = value
+    .replace(/\s*-\s*topic\s*$/i, "")
+    .replace(/\s*vevo\s*$/i, "")
+    .replace(/\s+official\s*$/i, "");
+  return normalizeText(stripped);
+}
+
+function splitArtists(author: string): string[] {
+  return author
+    .split(/(?:,|;|&|\bfeat\.?\b|\bft\.?\b)/i)
+    .map((part) => normalizeText(part))
+    .filter((part) => part.length > 0 && part !== "unknown artist");
+}
+
+function compact(value: string): string {
+  return value.replace(/\s+/g, "");
+}
+
+function matchesArtistName(haystack: string, artist: string): boolean {
+  if (!haystack || !artist) return false;
+  if (haystack === artist) return true;
+  if (haystack.includes(artist)) return true;
+  const compactHaystack = compact(haystack);
+  const compactArtist = compact(artist);
+  return compactArtist.length >= 3 && compactHaystack.includes(compactArtist);
+}
+
 export function buildSpotifySearchQuery(item: SpotifyTrackMeta): string {
   const title = normalizeSpaces(item.title);
-  const author = normalizeSpaces(item.author);
-  if (!author || author.toLowerCase() === "unknown artist") {
+  const primaryArtist = normalizeSpaces(item.author.split(/[,;]/)[0] ?? "");
+  if (!primaryArtist || primaryArtist.toLowerCase() === "unknown artist") {
     return title;
   }
-  return `${title} ${author}`;
+  return `${primaryArtist} - ${title}`;
 }
 
 export function pickBestMatchingTrack(
@@ -137,52 +214,146 @@ export function pickBestMatchingTrack(
 ): MusicTrack | null {
   if (candidates.length === 0) return null;
 
-  const targetTitle = normalizeSpaces(target.title).toLowerCase();
-  const targetPrimaryAuthor = normalizeSpaces(
-    target.author.split(",")[0] ?? target.author,
-  ).toLowerCase();
+  const fullTargetTitle = normalizeText(target.title);
+  const coreTargetTitle = stripCoreTitleNoise(target.title) || fullTargetTitle;
+  const targetTitleTokens = coreTargetTitle.split(" ").filter(Boolean);
+
+  const targetArtists = splitArtists(target.author);
+  const primaryArtist = targetArtists[0] ?? null;
+  const secondaryArtists = targetArtists.slice(1);
   const hasDuration = target.durationMs > 0;
 
-  let bestTrack = candidates[0]!;
-  let bestScore = -1;
+  let bestTrack: MusicTrack | null = null;
+  let bestScore = Number.NEGATIVE_INFINITY;
 
   for (const candidate of candidates) {
-    let score = 0;
-    const durationDiff = hasDuration
-      ? Math.abs(candidate.durationMs - target.durationMs)
-      : Number.POSITIVE_INFINITY;
-    const withinDuration = hasDuration && durationDiff <= DURATION_TOLERANCE_MS;
+    const fullCandTitle = normalizeText(candidate.title);
+    const coreCandTitle = stripCoreTitleNoise(candidate.title) || fullCandTitle;
 
-    if (withinDuration) {
-      score += 4;
+    // 1. Title parity check
+    let titleScore = 0;
+    if (coreCandTitle && coreTargetTitle) {
+      if (coreCandTitle === coreTargetTitle) {
+        titleScore = 50;
+      } else if (
+        coreCandTitle.includes(coreTargetTitle) ||
+        fullCandTitle.includes(coreTargetTitle) ||
+        (coreCandTitle.length >= 3 && coreTargetTitle.includes(coreCandTitle))
+      ) {
+        titleScore = 35;
+      } else if (targetTitleTokens.length > 0) {
+        const candWords = new Set(fullCandTitle.split(" ").filter(Boolean));
+        const overlapCount = targetTitleTokens.filter((tok) => candWords.has(tok)).length;
+        if (overlapCount / targetTitleTokens.length >= 0.6) {
+          titleScore = 20;
+        }
+      }
     }
 
-    const candTitle = normalizeSpaces(candidate.title).toLowerCase();
-    const candAuthor = normalizeSpaces(candidate.author).toLowerCase();
-
-    if (
-      targetTitle &&
-      (candTitle.includes(targetTitle) || targetTitle.includes(candTitle))
-    ) {
-      score += 2;
+    if (titleScore === 0) {
+      continue;
     }
 
-    if (
-      targetPrimaryAuthor &&
-      targetPrimaryAuthor !== "unknown artist" &&
-      (candAuthor.includes(targetPrimaryAuthor) ||
-        candTitle.includes(targetPrimaryAuthor))
-    ) {
-      score += 2;
+    // 2. Artist parity check
+    const candAuthor = normalizeChannelAuthor(candidate.author);
+    let artistScore = 0;
+    let hasArtistMatch = false;
+
+    if (!primaryArtist) {
+      hasArtistMatch = true;
+    } else if (matchesArtistName(candAuthor, primaryArtist)) {
+      artistScore = 100;
+      hasArtistMatch = true;
+    } else if (matchesArtistName(fullCandTitle, primaryArtist)) {
+      artistScore = 60;
+      hasArtistMatch = true;
+    } else if (secondaryArtists.some((sec) => matchesArtistName(candAuthor, sec))) {
+      artistScore = 40;
+      hasArtistMatch = true;
     }
 
-    if (score > bestScore) {
-      bestScore = score;
+    if (!hasArtistMatch) {
+      continue;
+    }
+
+    // 3. Duration bonus
+    let durationScore = 0;
+    if (hasDuration && candidate.durationMs > 0) {
+      const durationDiff = Math.abs(candidate.durationMs - target.durationMs);
+      if (durationDiff <= DURATION_TOLERANCE_MS) {
+        durationScore = 15;
+      } else if (durationDiff <= WIDE_DURATION_TOLERANCE_MS) {
+        durationScore = 6;
+      }
+    }
+
+    // 4. Unwanted variant penalty (only if keyword is not part of the target title)
+    let variantPenalty = 0;
+    const candCombined = `${fullCandTitle} ${candAuthor}`;
+    for (const variant of UNWANTED_VARIANTS) {
+      if (candCombined.includes(variant) && !fullTargetTitle.includes(variant)) {
+        variantPenalty += 40;
+      }
+    }
+
+    const totalScore = artistScore + titleScore + durationScore - variantPenalty;
+    if (totalScore > bestScore) {
+      bestScore = totalScore;
       bestTrack = candidate;
     }
   }
 
   return bestTrack;
+}
+
+export type TrackSearchFn = (
+  query: string,
+  requester: TrackRequesterInfo,
+  source?: string,
+) => Promise<TrackSearchResult>;
+
+export async function resolveSpotifyTrackWithSearch(
+  searchFn: TrackSearchFn,
+  item: SpotifyTrackMeta,
+  requester: TrackRequesterInfo,
+): Promise<MusicTrack | null> {
+  const primaryQuery = buildSpotifySearchQuery(item);
+
+  const trySearch = async (query: string, source: string): Promise<MusicTrack | null> => {
+    const result = await searchFn(query, requester, source);
+    if (result.loadType === "error" || result.loadType === "empty" || result.tracks.length === 0) {
+      return null;
+    }
+    const matched = pickBestMatchingTrack(result.tracks, item);
+    if (!matched) return null;
+    return {
+      ...matched,
+      artworkUrl: matched.artworkUrl ?? item.artworkUrl,
+    };
+  };
+
+  // Step A: YouTube Music with "PrimaryArtist - Title"
+  const ytmMatch = await trySearch(primaryQuery, "ytmsearch");
+  if (ytmMatch) return ytmMatch;
+
+  // Step B: Standard YouTube search with "PrimaryArtist - Title"
+  const ytMatch = await trySearch(primaryQuery, "ytsearch");
+  if (ytMatch) return ytMatch;
+
+  // Step C: Multi-artist fallback with full artist list if different
+  const cleanTitle = normalizeSpaces(item.title);
+  const cleanAuthor = normalizeSpaces(item.author);
+  const fullQuery =
+    cleanAuthor && cleanAuthor.toLowerCase() !== "unknown artist"
+      ? `${cleanTitle} ${cleanAuthor}`
+      : cleanTitle;
+
+  if (fullQuery !== primaryQuery) {
+    const fullMatch = await trySearch(fullQuery, "ytsearch");
+    if (fullMatch) return fullMatch;
+  }
+
+  return null;
 }
 
 interface EmbedImage {

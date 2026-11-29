@@ -15,6 +15,8 @@ import {
   buildPrevEmbed,
   buildQueueEmbed,
   buildRestartEmbed,
+  buildSearchResultsEmbed,
+  buildSearchSelectRow,
   buildSeekEmbed,
   buildShuffleEmbed,
   buildSkipEmbed,
@@ -96,6 +98,24 @@ export async function handlePrefixMessage(
           components: result.startedPlayback
             ? [buildPlayerControlsRow(false, queue.loopMode)]
             : [],
+        });
+        break;
+      }
+
+      case "search":
+      case "find": {
+        const result = await music.searchTracks({
+          guildId: message.guildId,
+          query: parsed.args,
+          requester: {
+            id: message.author.id,
+            tag: message.author.tag,
+          },
+          limit: 5,
+        });
+        await sendReply(message, {
+          embeds: [buildSearchResultsEmbed(result)],
+          components: [buildSearchSelectRow(result)],
         });
         break;
       }

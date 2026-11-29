@@ -120,35 +120,66 @@ async function handleSelectMenuInteraction(
 ): Promise<void> {
   if (!interaction.guildId) return;
 
-  if (interaction.customId !== SELECT_IDS.historyPlay) return;
-
-  const selected = interaction.values[0];
-  const historyId = selected ? Number.parseInt(selected, 10) : Number.NaN;
-  if (!Number.isFinite(historyId)) {
-    throw new MusicError("HISTORY_NOT_FOUND", "Invalid history selection.");
-  }
-
   const member = interaction.member as GuildMember | null;
   const voiceChannelId = member?.voice?.channelId ?? null;
+  const requester = {
+    id: interaction.user.id,
+    tag: interaction.user.tag,
+  };
 
-  await interaction.deferReply();
+  if (interaction.customId === SELECT_IDS.historyPlay) {
+    const selected = interaction.values[0];
+    const historyId = selected ? Number.parseInt(selected, 10) : Number.NaN;
+    if (!Number.isFinite(historyId)) {
+      throw new MusicError("HISTORY_NOT_FOUND", "Invalid history selection.");
+    }
 
-  const result = await music.playFromHistory({
-    guildId: interaction.guildId,
-    voiceChannelId,
-    textChannelId: interaction.channelId,
-    historyId,
-    requester: {
-      id: interaction.user.id,
-      tag: interaction.user.tag,
-    },
-  });
+    await interaction.deferReply();
 
-  const queue = music.getQueue(interaction.guildId);
-  await interaction.editReply({
-    embeds: [buildPlayResultEmbed(result)],
-    components: result.startedPlayback ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
-  });
+    const result = await music.playFromHistory({
+      guildId: interaction.guildId,
+      voiceChannelId,
+      textChannelId: interaction.channelId,
+      historyId,
+      requester,
+    });
+
+    const queue = music.getQueue(interaction.guildId);
+    await interaction.editReply({
+      embeds: [buildPlayResultEmbed(result)],
+      components: result.startedPlayback ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
+    });
+    return;
+  }
+
+  if (interaction.customId === SELECT_IDS.searchPick) {
+    const selected = interaction.values[0] ?? "";
+    const colonIdx = selected.lastIndexOf(":");
+    const searchId = colonIdx > 0 ? selected.slice(0, colonIdx) : "";
+    const indexStr = colonIdx > 0 ? selected.slice(colonIdx + 1) : "";
+    const index = /^\d+$/.test(indexStr) ? Number.parseInt(indexStr, 10) : Number.NaN;
+
+    if (!searchId || !Number.isInteger(index) || index < 0) {
+      throw new MusicError("SEARCH_EXPIRED", "Invalid search selection. Run `/search` again.");
+    }
+
+    await interaction.deferReply();
+
+    const result = await music.playFromSearch({
+      guildId: interaction.guildId,
+      voiceChannelId,
+      textChannelId: interaction.channelId,
+      searchId,
+      index,
+      requester,
+    });
+
+    const queue = music.getQueue(interaction.guildId);
+    await interaction.editReply({
+      embeds: [buildPlayResultEmbed(result)],
+      components: result.startedPlayback ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
+    });
+  }
 }
 
 export async function handleInteraction(

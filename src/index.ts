@@ -12,6 +12,7 @@ import {
   lavalinkTrackToMusicTrack,
 } from "./music/lavalinkAdapter.js";
 import { MusicService } from "./music/musicService.js";
+import { PotTokenManager } from "./music/potTokenManager.js";
 import { TrackCache } from "./music/trackCache.js";
 import { createLogger } from "./utils/logger.js";
 
@@ -34,6 +35,22 @@ async function main(): Promise<void> {
 
   const client = new Client({ intents });
   const lavalinkAdapter = new LavalinkPlayerManagerAdapter(client, config, logger);
+
+  let potTokenManager: PotTokenManager | null = null;
+  if (config.potProvider.url) {
+    const lavalinkBaseUrl = `${config.lavalink.secure ? "https" : "http"}://${config.lavalink.host}:${config.lavalink.port}`;
+    potTokenManager = new PotTokenManager({
+      potProviderUrl: config.potProvider.url,
+      lavalinkBaseUrl,
+      lavalinkPassword: config.lavalink.password,
+      refreshIntervalMs: config.potProvider.refreshIntervalMs,
+      logger,
+    });
+    lavalinkAdapter.manager.nodeManager.on("connect", () => {
+      void potTokenManager?.refreshNow(false);
+    });
+  }
+
   const presenceManager = new PresenceManager({
     setBotPresence: (data) => {
       client.user?.setPresence(data);
@@ -182,6 +199,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     logger.info("Shutting down Muzak", { signal });
     try {
+      potTokenManager?.dispose();
       presenceManager.dispose();
       await client.destroy();
       database.close();

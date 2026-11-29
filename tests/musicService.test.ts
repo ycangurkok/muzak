@@ -247,6 +247,14 @@ class FakePlayerManager implements PlayerManagerAdapter {
     return this.players.get(guildId);
   }
 
+  async search(
+    query: string,
+    requester: TrackRequesterInfo,
+    source?: string,
+  ): Promise<TrackSearchResult> {
+    return this.hooks.onSearch(query, requester, source);
+  }
+
   createPlayer(params: CreatePlayerParams): FakeGuildPlayer {
     const player = new FakeGuildPlayer(params, {
       ...this.hooks,
@@ -264,6 +272,7 @@ function createHarness(overrides?: {
   onSearch?: (query: string, requester: TrackRequesterInfo, source?: string) => Promise<TrackSearchResult>;
   spotify?: SpotifyMetadataResolver;
   spotifyLavaSrcEnabled?: boolean;
+  searchSessionTtlMs?: number;
   onPlaybackStateChange?: (guildId: string) => void;
 }) {
   const db = new MuzakDatabase(":memory:");
@@ -296,6 +305,7 @@ function createHarness(overrides?: {
     logger: silentLogger,
     spotify: overrides?.spotify,
     spotifyLavaSrcEnabled: overrides?.spotifyLavaSrcEnabled,
+    searchSessionTtlMs: overrides?.searchSessionTtlMs,
     onPlaybackStateChange: overrides?.onPlaybackStateChange,
   });
 
@@ -1329,6 +1339,161 @@ test("MusicService invokes onPlaybackStateChange across playback and queue mutat
 
     assert.equal(notifications.length, 9);
     assert.ok(notifications.every((id) => id === "g1"));
+  } finally {
+    db.close();
+  }
+});
+
+test("searchTracks returns top 5 results and playFromSearch plays when idle, queues when busy, and enforces guards", async () => {
+  let mode: "ok" | "empty" | "error" = "ok";
+  const notifications: string[] = [];
+
+  const { db, service } = createHarness({
+    onPlaybackStateChange: (guildId) => notifications.push(guildId),
+    onSearch: async (query, requester, source) => {
+      assert.equal(source, "ytsearch");
+      if (mode === "empty") {
+        return { loadType: "empty", tracks: [], playlistName: null, exceptionMessage: null };
+      }
+      if (mode === "error") {
+        return {
+          loadType: "error",
+          tracks: [],
+          playlistName: null,
+          exceptionMessage: "YouTube search failed",
+        };
+      }
+      const tracks = Array.from({ length: 8 }, (_, idx) =>
+        makeTrack(`yt-${idx + 1}`, requester, { title: `${query} #${idx + 1}` }),
+      );
+      return {
+        loadType: "search",
+        tracks,
+        playlistName: null,
+        exceptionMessage: null,
+      };
+    },
+  });
+
+  try {
+    await assert.rejects(
+      () => service.searchTracks({ guildId: "g1", query: "   ", requester: { id: "u1", tag: "Alice" } }),
+      (err: unknown) => err instanceof MusicError && err.code === "INVALID_QUERY",
+    );
+
+    mode = "empty";
+    await assert.rejects(
+      () => service.searchTracks({ guildId: "g1", query: "nothing here", requester: { id: "u1", tag: "Alice" } }),
+      (err: unknown) => err instanceof MusicError && err.code === "NO_RESULTS",
+    );
+
+    mode = "error";
+    await assert.rejects(
+      () => service.searchTracks({ guildId: "g1", query: "broken", requester: { id: "u1", tag: "Alice" } }),
+      (err: unknown) => err instanceof MusicError && err.code === "SEARCH_FAILED",
+    );
+
+    mode = "ok";
+    const searchRes = await service.searchTracks({
+      guildId: "g1",
+      query: "ambient techno",
+      requester: { id: "u1", tag: "Alice" },
+    });
+    assert.equal(searchRes.tracks.length, 5);
+    assert.equal(searchRes.tracks[0]?.identifier, "yt-1");
+    assert.equal(searchRes.tracks[4]?.identifier, "yt-5");
+
+    // Picking requires voice channel
+    await assert.rejects(
+      () =>
+        service.playFromSearch({
+          guildId: "g1",
+          voiceChannelId: null,
+          textChannelId: "tc-1",
+          searchId: searchRes.searchId,
+          index: 1,
+          requester: { id: "u2", tag: "Bob" },
+        }),
+      (err: unknown) => err instanceof MusicError && err.code === "NOT_IN_VOICE",
+    );
+
+    // First pick starts playing immediately when idle
+    const firstPick = await service.playFromSearch({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      searchId: searchRes.searchId,
+      index: 1,
+      requester: { id: "u2", tag: "Bob" },
+    });
+    assert.equal(firstPick.mode, "playing");
+    assert.equal(firstPick.startedPlayback, true);
+    assert.equal(firstPick.track.identifier, "yt-2");
+    assert.equal(firstPick.track.requester.tag, "Bob");
+
+    // Second pick queues because playback is active
+    const secondPick = await service.playFromSearch({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      searchId: searchRes.searchId,
+      index: 4,
+      requester: { id: "u3", tag: "Carol" },
+    });
+    assert.equal(secondPick.mode, "queued");
+    assert.equal(secondPick.startedPlayback, false);
+    assert.equal(secondPick.queuePosition, 1);
+    assert.equal(secondPick.track.identifier, "yt-5");
+    assert.equal(notifications.length, 2);
+
+    // Out-of-range index or unknown searchId throws SEARCH_EXPIRED
+    await assert.rejects(
+      () =>
+        service.playFromSearch({
+          guildId: "g1",
+          voiceChannelId: "vc-1",
+          textChannelId: "tc-1",
+          searchId: searchRes.searchId,
+          index: 99,
+          requester: { id: "u1", tag: "Alice" },
+        }),
+      (err: unknown) => err instanceof MusicError && err.code === "SEARCH_EXPIRED",
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("playFromSearch rejects expired search sessions", async () => {
+  const { db, service } = createHarness({
+    searchSessionTtlMs: 0,
+    onSearch: async (_query, requester) => ({
+      loadType: "search",
+      tracks: [makeTrack("exp-1", requester)],
+      playlistName: null,
+      exceptionMessage: null,
+    }),
+  });
+
+  try {
+    const res = await service.searchTracks({
+      guildId: "g1",
+      query: "expiring query",
+      requester: { id: "u1", tag: "Alice" },
+    });
+
+    await assert.rejects(
+      () =>
+        service.playFromSearch({
+          guildId: "g1",
+          voiceChannelId: "vc-1",
+          textChannelId: "tc-1",
+          searchId: res.searchId,
+          index: 0,
+          requester: { id: "u1", tag: "Alice" },
+        }),
+      (err: unknown) => err instanceof MusicError && err.code === "SEARCH_EXPIRED",
+    );
   } finally {
     db.close();
   }

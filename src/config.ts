@@ -20,6 +20,10 @@ export interface AppConfig {
   spotify: {
     lavaSrcEnabled: boolean;
   };
+  potProvider: {
+    url: string | null;
+    refreshIntervalMs: number;
+  };
   logLevel: LogLevel;
 }
 
@@ -88,6 +92,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     idleDisconnectMs: parseIntEnv(env, "IDLE_DISCONNECT_MS", 300_000, 0),
     spotify: {
       lavaSrcEnabled: parseBoolEnv(env, "SPOTIFY_LAVASRC_ENABLED", false),
+    },
+    potProvider: {
+      url: env.POT_PROVIDER_URL?.trim().replace(/\/+$/, "") || null,
+      refreshIntervalMs: parseIntEnv(env, "POT_REFRESH_INTERVAL_MS", 1_800_000, 60_000),
     },
     logLevel: parseLogLevel(env.LOG_LEVEL),
   };

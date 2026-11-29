@@ -61,6 +61,26 @@ function createInMemoryMusicService() {
   const manager: PlayerManagerAdapter = {
     hasUsableNode: () => true,
     getPlayer: (guildId) => playersMap.get(guildId),
+    async search(query, requester, source): Promise<TrackSearchResult> {
+      if (source === "ytsearch") {
+        const tracks = Array.from({ length: 6 }, (_, idx) =>
+          makeTrack(`${query}-${idx + 1}`, requester),
+        );
+        return {
+          loadType: "search",
+          tracks,
+          playlistName: null,
+          exceptionMessage: null,
+        };
+      }
+      const id = query.match(/v=([^&]+)/)?.[1] ?? query;
+      return {
+        loadType: "track",
+        tracks: [makeTrack(id, requester)],
+        playlistName: null,
+        exceptionMessage: null,
+      };
+    },
     createPlayer: (params: CreatePlayerParams) => {
       let connected = false;
       let playing = false;
@@ -565,3 +585,118 @@ test("lazy UnresolvedTrack.resolve() enforces strict title + artist parity (Tear
   assert.equal(built.info.author, "Massive Attack");
   assert.equal(built.encoded, "enc-right");
 });
+
+test("handleInteraction executes /search and select menu picks to play when idle and queue when busy", async () => {
+  const { db, service } = createInMemoryMusicService();
+  try {
+    const replies: Array<{ type: string; payload: unknown }> = [];
+
+    const makeSlashSearch = (query: string): Interaction => {
+      let deferred = false;
+      return {
+        guildId: "g1",
+        channelId: "tc1",
+        commandName: "search",
+        user: { id: "u1", tag: "Alice#0001" },
+        member: { voice: { channelId: "vc-1" } },
+        options: {
+          getString: () => query,
+          getUser: () => null,
+          getInteger: () => null,
+        },
+        get deferred() { return deferred; },
+        replied: false,
+        isChatInputCommand: () => true,
+        isButton: () => false,
+        isStringSelectMenu: () => false,
+        isRepliable: () => true,
+        deferReply: async () => { deferred = true; },
+        reply: async (payload: unknown) => { replies.push({ type: "reply", payload }); },
+        editReply: async (payload: unknown) => { replies.push({ type: "editReply", payload }); },
+        followUp: async (payload: unknown) => { replies.push({ type: "followUp", payload }); },
+      } as unknown as Interaction;
+    };
+
+    const makeSelectMenu = (value: string, voiceChannelId: string | null): Interaction => {
+      let deferred = false;
+      return {
+        guildId: "g1",
+        channelId: "tc1",
+        customId: SELECT_IDS.searchPick,
+        values: [value],
+        user: { id: "u1", tag: "Alice#0001" },
+        member: { voice: { channelId: voiceChannelId } },
+        get deferred() { return deferred; },
+        replied: false,
+        isChatInputCommand: () => false,
+        isButton: () => false,
+        isStringSelectMenu: () => true,
+        isRepliable: () => true,
+        deferReply: async () => { deferred = true; },
+        reply: async (payload: unknown) => { replies.push({ type: "reply", payload }); },
+        editReply: async (payload: unknown) => { replies.push({ type: "editReply", payload }); },
+        followUp: async (payload: unknown) => { replies.push({ type: "followUp", payload }); },
+      } as unknown as Interaction;
+    };
+
+    await handleInteraction(makeSlashSearch("boards of canada"), service, silentLogger);
+    const searchReply = replies[replies.length - 1]?.payload as {
+      embeds: Array<{ toJSON(): { title?: string; description?: string } }>;
+      components: Array<{
+        toJSON(): {
+          components: Array<{ custom_id?: string; options?: Array<{ value: string }> }>;
+        };
+      }>;
+    };
+    assert.equal(searchReply.embeds[0]?.toJSON().title, "Search Results");
+    const menuRow = searchRowFromReply(searchReply);
+    assert.equal(menuRow.custom_id, SELECT_IDS.searchPick);
+    assert.equal(menuRow.options?.length, 5);
+
+    const pickFirstValue = menuRow.options![0]!.value;
+    const pickThirdValue = menuRow.options![2]!.value;
+
+    // Pick #1 when idle -> starts playing immediately
+    await handleInteraction(makeSelectMenu(pickFirstValue, "vc-1"), service, silentLogger);
+    assert.equal(service.getQueue("g1").current?.identifier, "boards of canada-1");
+    assert.equal(service.getQueue("g1").upcoming.length, 0);
+
+    // Pick #3 while playing -> added to queue
+    await handleInteraction(makeSelectMenu(pickThirdValue, "vc-1"), service, silentLogger);
+    assert.equal(service.getQueue("g1").upcoming.length, 1);
+    assert.equal(service.getQueue("g1").upcoming[0]?.identifier, "boards of canada-3");
+
+    // Prefix !search returns a search menu too
+    const prefixReplies: unknown[] = [];
+    const prefixMessage = {
+      content: "!search massive attack",
+      guildId: "g1",
+      channelId: "tc1",
+      author: { id: "u1", tag: "Alice#0001", bot: false },
+      member: { voice: { channelId: "vc-1" } },
+      reply: async (payload: unknown) => {
+        prefixReplies.push(payload);
+      },
+    } as unknown as Message;
+    await handlePrefixMessage(prefixMessage, "!", service, silentLogger);
+    const prefixPayload = prefixReplies[0] as {
+      embeds: Array<{ toJSON(): { title?: string } }>;
+      components: Array<{ toJSON(): { components: Array<{ custom_id?: string; options?: unknown[] }> } }>;
+    };
+    assert.equal(prefixPayload.embeds[0]?.toJSON().title, "Search Results");
+    assert.equal(prefixPayload.components[0]?.toJSON().components[0]?.custom_id, SELECT_IDS.searchPick);
+    assert.equal(prefixPayload.components[0]?.toJSON().components[0]?.options?.length, 5);
+  } finally {
+    db.close();
+  }
+});
+
+function searchRowFromReply(reply: {
+  components: Array<{
+    toJSON(): {
+      components: Array<{ custom_id?: string; options?: Array<{ value: string }> }>;
+    };
+  }>;
+}) {
+  return reply.components[0]!.toJSON().components[0]!;
+}

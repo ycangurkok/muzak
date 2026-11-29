@@ -6,7 +6,9 @@ import {
   type Player,
   type RepeatMode,
   type SearchPlatform,
+  type SearchResult,
   type Track,
+  type UnresolvedSearchResult,
   type UnresolvedTrack,
 } from "lavalink-client";
 import type { Client } from "discord.js";
@@ -175,6 +177,19 @@ export function toLavalinkTrack(
   return manager.utils.buildTrack(rawPayload, track.requester);
 }
 
+function toSearchPlatformQuery(query: string, source?: string) {
+  return source ? { query, source: source as SearchPlatform } : { query };
+}
+
+function normalizeLavalinkSearchResult(res: SearchResult | UnresolvedSearchResult): TrackSearchResult {
+  return {
+    loadType: res.loadType as SearchLoadType,
+    tracks: res.tracks.map(lavalinkTrackToMusicTrack),
+    playlistName: res.playlist?.name ?? null,
+    exceptionMessage: res.exception?.message ?? null,
+  };
+}
+
 class LavalinkGuildPlayerAdapter implements GuildPlayerAdapter {
   constructor(
     private readonly manager: LavalinkManager,
@@ -252,20 +267,8 @@ class LavalinkGuildPlayerAdapter implements GuildPlayerAdapter {
     requester: TrackRequesterInfo,
     source?: string,
   ): Promise<TrackSearchResult> {
-    const res = await this.player.search(
-      source
-        ? { query, source: source as SearchPlatform }
-        : { query },
-      requester,
-      false,
-    );
-
-    return {
-      loadType: res.loadType as SearchLoadType,
-      tracks: res.tracks.map(lavalinkTrackToMusicTrack),
-      playlistName: res.playlist?.name ?? null,
-      exceptionMessage: res.exception?.message ?? null,
-    };
+    const res = await this.player.search(toSearchPlatformQuery(query, source), requester, false);
+    return normalizeLavalinkSearchResult(res);
   }
 
   async enqueue(tracks: MusicTrack | MusicTrack[], index?: number): Promise<void> {
@@ -423,6 +426,22 @@ export class LavalinkPlayerManagerAdapter implements PlayerManagerAdapter {
       this.manager.players.values(),
       (player) => new LavalinkGuildPlayerAdapter(this.manager, player),
     );
+  }
+
+  async search(
+    query: string,
+    requester: TrackRequesterInfo,
+    source?: string,
+  ): Promise<TrackSearchResult> {
+    const node =
+      this.manager.nodeManager.leastUsedNodes("memory")[0] ??
+      Array.from(this.manager.nodeManager.nodes.values()).find((n) => n.connected);
+    if (!node) {
+      throw new Error("No connected Lavalink nodes available.");
+    }
+
+    const res = await node.search(toSearchPlatformQuery(query, source), requester, false);
+    return normalizeLavalinkSearchResult(res);
   }
 
   createPlayer(params: CreatePlayerParams): GuildPlayerAdapter {

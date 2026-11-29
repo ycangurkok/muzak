@@ -71,6 +71,7 @@ export interface PlayerManagerAdapter {
   hasUsableNode(): boolean;
   getPlayer(guildId: string): GuildPlayerAdapter | undefined;
   createPlayer(params: CreatePlayerParams): GuildPlayerAdapter;
+  search(query: string, requester: TrackRequesterInfo, source?: string): Promise<TrackSearchResult>;
 }
 
 export interface PlayRequest {
@@ -164,6 +165,28 @@ export interface PlayFromHistoryRequest {
   requester: TrackRequesterInfo;
 }
 
+export interface SearchTracksRequest {
+  guildId: string;
+  query: string;
+  requester: TrackRequesterInfo;
+  limit?: number;
+}
+
+export interface SearchTracksResult {
+  searchId: string;
+  query: string;
+  tracks: MusicTrack[];
+}
+
+export interface PlayFromSearchRequest {
+  guildId: string;
+  voiceChannelId: string | null;
+  textChannelId: string;
+  searchId: string;
+  index: number;
+  requester: TrackRequesterInfo;
+}
+
 export interface LoopRequest extends VoiceActionRequest {
   mode?: LoopMode;
 }
@@ -192,6 +215,7 @@ export type MusicErrorCode =
   | "NO_PREVIOUS_TRACK"
   | "QUEUE_TOO_SHORT"
   | "HISTORY_NOT_FOUND"
+  | "SEARCH_EXPIRED"
   | "INVALID_QUERY"
   | "NO_RESULTS"
   | "SEARCH_FAILED"

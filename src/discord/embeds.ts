@@ -17,6 +17,7 @@ import type {
   PrevResult,
   QueueSnapshot,
   RestartResult,
+  SearchTracksResult,
   SeekResult,
   ShuffleResult,
   SkipResult,
@@ -40,6 +41,7 @@ export const BUTTON_IDS = {
 
 export const SELECT_IDS = {
   historyPlay: "muzak:history_play",
+  searchPick: "muzak:search_pick",
 } as const;
 
 export function formatDuration(ms: number, isStream = false): string {
@@ -120,6 +122,25 @@ export function buildHistorySelectRow(
   const menu = new StringSelectMenuBuilder()
     .setCustomId(SELECT_IDS.historyPlay)
     .setPlaceholder("Pick a song from history to play or queue...")
+    .addOptions(options);
+
+  return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
+}
+
+export function buildSearchSelectRow(
+  result: SearchTracksResult,
+): ActionRowBuilder<StringSelectMenuBuilder> {
+  const options = result.tracks.slice(0, 5).map((track, idx) => {
+    const duration = formatDuration(track.durationMs, track.isStream);
+    return new StringSelectMenuOptionBuilder()
+      .setLabel(truncate(`${idx + 1}. ${track.title}`, 100))
+      .setDescription(truncate(`${duration} • ${track.author}`, 100))
+      .setValue(`${result.searchId}:${idx}`);
+  });
+
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId(SELECT_IDS.searchPick)
+    .setPlaceholder("Pick a song to play or queue...")
     .addOptions(options);
 
   return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
@@ -344,6 +365,24 @@ export function buildHistoryEmbed(
     .setDescription(lines.join("\n"))
     .setFooter({ text: "Select a track below to play or queue it immediately" });
 
+  return embed;
+}
+
+export function buildSearchResultsEmbed(result: SearchTracksResult): EmbedBuilder {
+  const lines = result.tracks.map((track, idx) => {
+    const dur = formatDuration(track.durationMs, track.isStream);
+    return `\`${idx + 1}.\` ${trackLink(track)} \`[${dur}]\` — *${track.author}*`;
+  });
+
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.primary)
+    .setTitle("Search Results")
+    .setDescription(`Top results for **${result.query}**:\n\n${lines.join("\n")}`)
+    .setFooter({ text: "Select a track below to play or queue it" });
+
+  if (result.tracks[0]?.artworkUrl) {
+    embed.setThumbnail(result.tracks[0].artworkUrl);
+  }
   return embed;
 }
 

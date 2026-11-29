@@ -17,6 +17,7 @@ import { prevCommand } from "./prev.js";
 import { queueCommand } from "./queue.js";
 import { restartCommand } from "./restart.js";
 import { resumeCommand } from "./resume.js";
+import { searchCommand } from "./search.js";
 import { seekCommand } from "./seek.js";
 import { shuffleCommand } from "./shuffle.js";
 import { skipCommand } from "./skip.js";
@@ -28,6 +29,7 @@ export interface SlashCommand {
 
 export const ALL_COMMANDS: SlashCommand[] = [
   playCommand,
+  searchCommand,
   pauseCommand,
   resumeCommand,
   skipCommand,

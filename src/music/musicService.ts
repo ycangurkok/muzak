@@ -14,11 +14,14 @@ import {
   type PauseResult,
   type PlayerManagerAdapter,
   type PlayFromHistoryRequest,
+  type PlayFromSearchRequest,
   type PlayRequest,
   type PlayResult,
   type PrevResult,
   type QueueSnapshot,
   type RestartResult,
+  type SearchTracksRequest,
+  type SearchTracksResult,
   type SeekRequest,
   type SeekResult,
   type ShuffleResult,
@@ -45,7 +48,17 @@ export interface MusicServiceDeps {
   logger: Logger;
   spotify?: SpotifyMetadataResolver;
   spotifyLavaSrcEnabled?: boolean;
+  searchSessionTtlMs?: number;
   onPlaybackStateChange?: (guildId: string) => void;
+}
+
+const DEFAULT_SEARCH_SESSION_TTL_MS = 300_000;
+const MAX_SEARCH_SESSIONS = 200;
+
+interface SearchSessionEntry {
+  guildId: string;
+  tracks: MusicTrack[];
+  expiresAt: number;
 }
 
 export class MusicService {
@@ -55,11 +68,15 @@ export class MusicService {
   private readonly logger: Logger;
   private readonly spotify: SpotifyMetadataResolver;
   private readonly spotifyLavaSrcEnabled: boolean;
+  private readonly searchSessionTtlMs: number;
   private readonly onPlaybackStateChange?: (guildId: string) => void;
   /** Per-guild SQLite row ID cursor when walking backward through persisted history via /prev */
   private readonly dbHistoryCursor = new Map<string, number>();
   /** Per-guild mutex chain to serialize queue mutations & playback transitions */
   private readonly guildLocks = new Map<string, Promise<void>>();
+  /** In-memory search sessions backing /search pick menus */
+  private readonly searchSessions = new Map<string, SearchSessionEntry>();
+  private searchSessionCounter = 0;
 
   constructor(deps: MusicServiceDeps) {
     this.players = deps.players;
@@ -68,6 +85,7 @@ export class MusicService {
     this.logger = deps.logger;
     this.spotify = deps.spotify ?? new SpotifyMetadataResolver();
     this.spotifyLavaSrcEnabled = deps.spotifyLavaSrcEnabled ?? false;
+    this.searchSessionTtlMs = Math.max(0, deps.searchSessionTtlMs ?? DEFAULT_SEARCH_SESSION_TTL_MS);
     this.onPlaybackStateChange = deps.onPlaybackStateChange;
   }
 
@@ -493,6 +511,99 @@ export class MusicService {
     }));
   }
 
+  async searchTracks(req: SearchTracksRequest): Promise<SearchTracksResult> {
+    const trimmedQuery = req.query.trim();
+    if (!trimmedQuery) {
+      throw new MusicError("INVALID_QUERY", "Provide a search query.");
+    }
+
+    if (!this.players.hasUsableNode()) {
+      throw new MusicError(
+        "NO_LAVALINK_NODES",
+        "Audio engine (Lavalink) is not connected yet. Try again in a moment.",
+      );
+    }
+
+    const limit = Math.max(1, Math.min(10, Math.floor(req.limit ?? 5)));
+    const searchResult = await this.players.search(trimmedQuery, req.requester, "ytsearch");
+
+    if (searchResult.loadType === "error") {
+      throw new MusicError(
+        "SEARCH_FAILED",
+        searchResult.exceptionMessage
+          ? `Search failed: ${searchResult.exceptionMessage}`
+          : "Search failed.",
+      );
+    }
+
+    if (searchResult.loadType === "empty" || searchResult.tracks.length === 0) {
+      throw new MusicError("NO_RESULTS", `No results found for "${trimmedQuery}".`);
+    }
+
+    const now = Date.now();
+    this.pruneSearchSessions(now);
+
+    const tracks = searchResult.tracks.slice(0, limit);
+    const searchId = `s${++this.searchSessionCounter}_${now.toString(36)}`;
+    this.searchSessions.set(searchId, {
+      guildId: req.guildId,
+      tracks,
+      expiresAt: now + this.searchSessionTtlMs,
+    });
+
+    return {
+      searchId,
+      query: trimmedQuery,
+      tracks,
+    };
+  }
+
+  async playFromSearch(req: PlayFromSearchRequest): Promise<PlayResult> {
+    if (!req.voiceChannelId) {
+      throw new MusicError("NOT_IN_VOICE", "Join a voice channel before playing music.");
+    }
+
+    if (!this.players.hasUsableNode()) {
+      throw new MusicError(
+        "NO_LAVALINK_NODES",
+        "Audio engine (Lavalink) is not connected yet. Try again in a moment.",
+      );
+    }
+
+    const session = this.searchSessions.get(req.searchId);
+    if (!session || session.guildId !== req.guildId || session.expiresAt <= Date.now()) {
+      if (session && session.expiresAt <= Date.now()) {
+        this.searchSessions.delete(req.searchId);
+      }
+      throw new MusicError(
+        "SEARCH_EXPIRED",
+        "That search menu has expired. Run `/search` again.",
+      );
+    }
+
+    const selected =
+      Number.isInteger(req.index) && req.index >= 0 ? session.tracks[req.index] : undefined;
+    if (!selected) {
+      throw new MusicError(
+        "SEARCH_EXPIRED",
+        "Invalid search selection. Run `/search` again.",
+      );
+    }
+
+    const trackToPlay: MusicTrack = {
+      ...selected,
+      requester: { ...req.requester },
+    };
+
+    return this.enqueueResolvedTrack({
+      guildId: req.guildId,
+      voiceChannelId: req.voiceChannelId,
+      textChannelId: req.textChannelId,
+      track: trackToPlay,
+      cacheHit: true,
+    });
+  }
+
   async playFromHistory(req: PlayFromHistoryRequest): Promise<PlayResult> {
     if (!req.voiceChannelId) {
       throw new MusicError("NOT_IN_VOICE", "Join a voice channel before playing music.");
@@ -515,10 +626,26 @@ export class MusicService {
       requester: { ...req.requester },
     };
 
-    let player = this.players.getPlayer(req.guildId);
+    return this.enqueueResolvedTrack({
+      guildId: req.guildId,
+      voiceChannelId: req.voiceChannelId,
+      textChannelId: req.textChannelId,
+      track: trackToPlay,
+      cacheHit: true,
+    });
+  }
+
+  private async enqueueResolvedTrack(params: {
+    guildId: string;
+    voiceChannelId: string;
+    textChannelId: string;
+    track: MusicTrack;
+    cacheHit: boolean;
+  }): Promise<PlayResult> {
+    let player = this.players.getPlayer(params.guildId);
     if (player) {
       const isBusy = player.playing || player.paused || player.currentTrack !== null;
-      if (player.connected && player.voiceChannelId && player.voiceChannelId !== req.voiceChannelId) {
+      if (player.connected && player.voiceChannelId && player.voiceChannelId !== params.voiceChannelId) {
         if (isBusy) {
           throw new MusicError(
             "DIFFERENT_VOICE_CHANNEL",
@@ -526,48 +653,61 @@ export class MusicService {
           );
         }
       }
-      player.setTextChannel(req.textChannelId);
+      player.setTextChannel(params.textChannelId);
     } else {
       player = this.players.createPlayer({
-        guildId: req.guildId,
-        voiceChannelId: req.voiceChannelId,
-        textChannelId: req.textChannelId,
+        guildId: params.guildId,
+        voiceChannelId: params.voiceChannelId,
+        textChannelId: params.textChannelId,
       });
     }
 
-    await this.ensureConnected(player, req.voiceChannelId);
-    this.dbHistoryCursor.delete(req.guildId);
+    await this.ensureConnected(player, params.voiceChannelId);
+    this.dbHistoryCursor.delete(params.guildId);
 
-    return this.withGuildLock(req.guildId, async () => {
+    return this.withGuildLock(params.guildId, async () => {
       const wasIdle = !player.playing && !player.paused && player.currentTrack === null;
       const positionBeforeAdd = player.upcomingTracks.length;
-      await player.enqueue(trackToPlay);
+      await player.enqueue(params.track);
 
       if (wasIdle) {
         await player.playNext();
-        this.notifyStateChange(req.guildId);
+        this.notifyStateChange(params.guildId);
         return {
           mode: "playing",
-          track: trackToPlay,
+          track: params.track,
           addedCount: 1,
           playlistName: null,
           queuePosition: 0,
           startedPlayback: true,
-          cacheHit: true,
+          cacheHit: params.cacheHit,
         };
       }
 
-      this.notifyStateChange(req.guildId);
+      this.notifyStateChange(params.guildId);
       return {
         mode: "queued",
-        track: trackToPlay,
+        track: params.track,
         addedCount: 1,
         playlistName: null,
         queuePosition: positionBeforeAdd + 1,
         startedPlayback: false,
-        cacheHit: true,
+        cacheHit: params.cacheHit,
       };
     });
+  }
+
+  private pruneSearchSessions(now: number): void {
+    for (const [id, entry] of this.searchSessions.entries()) {
+      if (entry.expiresAt <= now) {
+        this.searchSessions.delete(id);
+      }
+    }
+    while (this.searchSessions.size >= MAX_SEARCH_SESSIONS) {
+      const oldestKey = this.searchSessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.searchSessions.delete(oldestKey);
+    }
   }
 
   private notifyStateChange(guildId: string): void {

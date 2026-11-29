@@ -9,6 +9,14 @@ services:
     networks:
       - muzak-net
 
+  pot-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: muzak-pot-provider
+    restart: unless-stopped
+    init: true
+    networks:
+      - muzak-net
+
   lavalink:
     image: ghcr.io/lavalink-devs/lavalink:4
     container_name: muzak-lavalink
@@ -45,12 +53,16 @@ services:
     depends_on:
       lavalink:
         condition: service_healthy
+      pot-provider:
+        condition: service_started
     env_file:
       - .env
     environment:
       LAVALINK_HOST: lavalink
       LAVALINK_PORT: 2333
       DATABASE_PATH: /app/data/muzak.db
+      POT_PROVIDER_URL: ${POT_PROVIDER_URL:-http://pot-provider:4416}
+      POT_REFRESH_INTERVAL_MS: ${POT_REFRESH_INTERVAL_MS:-1800000}
     volumes:
       - muzak-data:/app/data
     networks:

@@ -13,6 +13,8 @@ import {
   buildPrevEmbed,
   buildQueueEmbed,
   buildRestartEmbed,
+  buildSearchResultsEmbed,
+  buildSearchSelectRow,
   buildSeekEmbed,
   buildShuffleEmbed,
   buildSkipEmbed,
@@ -48,6 +50,7 @@ test("Slash command registry exposes all commands with valid JSON", () => {
     "queue",
     "restart",
     "resume",
+    "search",
     "seek",
     "shuffle",
     "skip",
@@ -160,6 +163,34 @@ test("formatDuration and embed builders produce clean Discord payloads", () => {
   assert.equal(buildHistoryEmbed(entries).toJSON().title, "Playback History");
   const selectJson = buildHistorySelectRow(entries).toJSON();
   assert.equal(selectJson.components.length, 1);
+
+  const searchTracks = Array.from({ length: 5 }, (_, idx) => ({
+    ...sampleTrack,
+    identifier: `res-${idx + 1}`,
+    title: `Result ${idx + 1}`,
+  }));
+  const searchResult = {
+    searchId: "s1_test",
+    query: "daft punk",
+    tracks: searchTracks,
+  };
+  const searchEmbed = buildSearchResultsEmbed(searchResult).toJSON();
+  assert.equal(searchEmbed.title, "Search Results");
+  assert.ok(searchEmbed.description?.includes("daft punk"));
+  assert.ok(searchEmbed.description?.includes("Result 5"));
+
+  const searchRowJson = buildSearchSelectRow(searchResult).toJSON() as {
+    components: Array<{
+      custom_id?: string;
+      options?: Array<{ label: string; value: string }>;
+    }>;
+  };
+  assert.equal(searchRowJson.components.length, 1);
+  assert.equal(searchRowJson.components[0]?.custom_id, "muzak:search_pick");
+  assert.equal(searchRowJson.components[0]?.options?.length, 5);
+  assert.equal(searchRowJson.components[0]?.options?.[0]?.label, "1. Result 1");
+  assert.equal(searchRowJson.components[0]?.options?.[0]?.value, "s1_test:0");
+  assert.equal(searchRowJson.components[0]?.options?.[4]?.value, "s1_test:4");
 });
 
 test("loadConfig validates required env vars and parses defaults", () => {
@@ -178,4 +209,15 @@ test("loadConfig validates required env vars and parses defaults", () => {
   assert.equal(cfg.lavalink.port, 2444);
   assert.equal(cfg.prefixCommandsEnabled, true);
   assert.equal(cfg.commandPrefix, "!");
+  assert.equal(cfg.potProvider.url, null);
+  assert.equal(cfg.potProvider.refreshIntervalMs, 1_800_000);
+
+  const cfgWithPot = loadConfig({
+    DISCORD_TOKEN: "tok",
+    DISCORD_CLIENT_ID: "cid",
+    POT_PROVIDER_URL: "http://pot-provider:4416/",
+    POT_REFRESH_INTERVAL_MS: "900000",
+  });
+  assert.equal(cfgWithPot.potProvider.url, "http://pot-provider:4416");
+  assert.equal(cfgWithPot.potProvider.refreshIntervalMs, 900_000);
 });

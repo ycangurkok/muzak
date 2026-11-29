@@ -12,6 +12,7 @@ import {
   BUTTON_IDS,
   SELECT_IDS,
   buildErrorEmbed,
+  buildLoopEmbed,
   buildPauseEmbed,
   buildPlayerControlsRow,
   buildPlayResultEmbed,
@@ -49,9 +50,10 @@ async function handleButtonInteraction(
       guildId: interaction.guildId,
       voiceChannelId,
     });
+    const queue = music.getQueue(interaction.guildId);
     await interaction.editReply({
       embeds: [buildSkipEmbed(result)],
-      components: result.nextTrack ? [buildPlayerControlsRow(false)] : [],
+      components: result.nextTrack ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
     });
     return;
   }
@@ -62,9 +64,10 @@ async function handleButtonInteraction(
       guildId: interaction.guildId,
       voiceChannelId,
     });
+    const queue = music.getQueue(interaction.guildId);
     await interaction.editReply({
       embeds: [buildPrevEmbed(result)],
-      components: [buildPlayerControlsRow(false)],
+      components: [buildPlayerControlsRow(false, queue.loopMode)],
     });
     return;
   }
@@ -75,9 +78,10 @@ async function handleButtonInteraction(
       guildId: interaction.guildId,
       voiceChannelId,
     });
+    const queue = music.getQueue(interaction.guildId);
     await interaction.editReply({
       embeds: [buildPauseEmbed(result)],
-      components: [buildPlayerControlsRow(result.paused)],
+      components: [buildPlayerControlsRow(result.paused, queue.loopMode)],
     });
     return;
   }
@@ -88,9 +92,24 @@ async function handleButtonInteraction(
       guildId: interaction.guildId,
       voiceChannelId,
     });
+    const queue = music.getQueue(interaction.guildId);
     await interaction.editReply({
       embeds: [buildRestartEmbed(result)],
-      components: [buildPlayerControlsRow(false)],
+      components: [buildPlayerControlsRow(false, queue.loopMode)],
+    });
+    return;
+  }
+
+  if (interaction.customId === BUTTON_IDS.cycleLoop) {
+    await interaction.deferReply();
+    const result = await music.setLoop({
+      guildId: interaction.guildId,
+      voiceChannelId,
+    });
+    const queue = music.getQueue(interaction.guildId);
+    await interaction.editReply({
+      embeds: [buildLoopEmbed(result)],
+      components: [buildPlayerControlsRow(queue.paused, result.mode)],
     });
   }
 }
@@ -125,9 +144,10 @@ async function handleSelectMenuInteraction(
     },
   });
 
+  const queue = music.getQueue(interaction.guildId);
   await interaction.editReply({
     embeds: [buildPlayResultEmbed(result)],
-    components: result.startedPlayback ? [buildPlayerControlsRow(false)] : [],
+    components: result.startedPlayback ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
   });
 }
 

@@ -17,6 +17,9 @@ export interface AppConfig {
   trackCacheTtlMs: number;
   trackCacheMaxEntries: number;
   idleDisconnectMs: number;
+  spotify: {
+    lavaSrcEnabled: boolean;
+  };
   logLevel: LogLevel;
 }
 
@@ -83,6 +86,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     trackCacheTtlMs: parseIntEnv(env, "TRACK_CACHE_TTL_MS", 300_000, 0),
     trackCacheMaxEntries: parseIntEnv(env, "TRACK_CACHE_MAX_ENTRIES", 250, 1),
     idleDisconnectMs: parseIntEnv(env, "IDLE_DISCONNECT_MS", 300_000, 0),
+    spotify: {
+      lavaSrcEnabled: parseBoolEnv(env, "SPOTIFY_LAVASRC_ENABLED", false),
+    },
     logLevel: parseLogLevel(env.LOG_LEVEL),
   };
 }

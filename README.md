@@ -4,17 +4,18 @@ A low-latency Discord music bot inspired by Groovy, built with **TypeScript**, *
 
 ## Features
 
-- **Fast voice join & YouTube playback (`/play`)**: Joins your voice channel and resolves the YouTube link/playlist **in parallel**, streaming via Lavalink's Opus passthrough (zero FFmpeg transcoding overhead).
-- **Queueing & Clearing (`/queue`, `/clear`)**: Adding songs while playing queues them without interruption; `/clear` stops playback and empties the queue while staying in voice.
-- **Playback Controls (`/pause`, `/resume`, `/skip`, `/prev`, `/restart`, `/seek`)**:
+- **Fast voice join & YouTube/Spotify playback (`/play`)**: Joins your voice channel and resolves YouTube links/playlists or Spotify tracks/playlists/albums (`open.spotify.com`, `spotify:` URIs, `spotify.link` short links) **in parallel**. YouTube streams via Lavalink's Opus passthrough; Spotify works out of the box with zero API keys (lazy-resolving playlist tracks on YouTube Music) and optionally supports native LavaSrc credentials.
+- **Queueing & Clearing (`/queue`, `/shuffle`, `/clear`)**: Adding songs while playing queues them without interruption; `/shuffle` randomizes the upcoming queue; `/clear` stops playback and empties the queue while staying in voice.
+- **Playback Controls (`/pause`, `/resume`, `/skip`, `/prev`, `/restart`, `/seek`, `/loop`)**:
   - `/pause` & `/resume`: Pause and resume playback cleanly.
   - `/skip` & `/prev`: Step forward and backward through the queue and history (putting the current track back at `#1` on `/prev`).
   - `/restart`: Restart the currently playing track from `0:00`.
   - `/seek <timestamp>`: Seek to an exact second using `MM:SS` (or `HH:MM:SS` for tracks longer than 1 hour).
+  - `/loop [single|playlist|off]`: Loop a single song, loop the entire queue/playlist, turn looping off, or omit the option to cycle modes.
 - **Playback History (`/history [user] [limit]`)**: Browse recently played tracks (optionally filtered by a specific friend) and pick any track from the dropdown to play or queue it immediately from SQLite without re-searching YouTube.
 - **Leave (`/leave`)**: Disconnect cleanly from the voice channel and destroy the active player.
-- **Interactive Controls**: `⏮️ Prev`, `⏸️ Pause / ▶️ Resume`, `⏭️ Skip`, and `🔄 Restart` buttons attached directly to playback embeds.
-- **Optional Prefix Commands**: Set `PREFIX_COMMANDS_ENABLED=true` in `.env` (after enabling *Message Content Intent* in the Discord Developer Portal) to also use `!play` (`!p`), `!pause`, `!resume`, `!skip` (`!s`), `!prev` (`!b`), `!restart`, `!seek`, `!clear` (`!stop`), `!queue` (`!q`), `!history` (`!h`), and `!leave` (`!dc`).
+- **Interactive Controls**: `⏮️ Prev`, `⏸️ Pause / ▶️ Resume`, `⏭️ Skip`, `🔄 Restart`, and `🔁 Loop` buttons attached directly to playback embeds.
+- **Optional Prefix Commands**: Set `PREFIX_COMMANDS_ENABLED=true` in `.env` (after enabling *Message Content Intent* in the Discord Developer Portal) to also use `!play` (`!p`), `!pause`, `!resume`, `!skip` (`!s`), `!prev` (`!b`), `!restart`, `!seek`, `!loop` (`!l`), `!shuffle` (`!sh`), `!clear` (`!stop`), `!queue` (`!q`), `!history` (`!h`), and `!leave` (`!dc`).
 
 ## Architecture Highlights
 
@@ -76,11 +77,12 @@ deno task dev
 │   ├── music/
 │   │   ├── musicService.ts       # Core playback, queue, seek, and history orchestration
 │   │   ├── lavalinkAdapter.ts    # Lavalink v4 client adapter
+│   │   ├── spotify.ts            # Spotify URL parser, embed resolver & match scorer
 │   │   ├── timestamp.ts          # MM:SS and HH:MM:SS seek timestamp parser
 │   │   ├── trackCache.ts         # TTL + LRU resolved track cache
 │   │   └── youtube.ts            # YouTube URL normalization & parsing
 │   └── discord/
-│       ├── commands/             # /play, /pause, /resume, /skip, /prev, /restart, /seek, /clear, /queue, /history, /leave
+│       ├── commands/             # /play, /pause, /resume, /skip, /prev, /restart, /seek, /loop, /shuffle, /clear, /queue, /history, /leave
 │       ├── embeds.ts             # Discord embeds, button controls & history select menu
 │       ├── interactions.ts       # Slash command, button & select menu router
 │       └── prefixCommands.ts     # Optional ! prefix command handler

@@ -39,7 +39,7 @@ export const seekCommand: SlashCommand = {
     const queue = music.getQueue(interaction.guildId);
     await interaction.editReply({
       embeds: [buildSeekEmbed(result)],
-      components: [buildPlayerControlsRow(queue.paused)],
+      components: [buildPlayerControlsRow(queue.paused, queue.loopMode)],
     });
   },
 };

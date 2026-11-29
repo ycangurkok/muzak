@@ -38,6 +38,7 @@ async function main(): Promise<void> {
     history: historyRepo,
     trackCache,
     logger,
+    spotifyLavaSrcEnabled: config.spotify.lavaSrcEnabled,
   });
 
   // Forward raw voice gateway events to Lavalink (required for voice connection handshake)

@@ -10,11 +10,11 @@ import type { SlashCommand } from "./index.js";
 export const playCommand: SlashCommand = {
   data: new SlashCommandBuilder()
     .setName("play")
-    .setDescription("Join your voice channel and play or queue a YouTube link or search query")
+    .setDescription("Join your voice channel and play or queue a YouTube/Spotify link or search query")
     .addStringOption((option) =>
       option
         .setName("query")
-        .setDescription("YouTube video/playlist link or song title")
+        .setDescription("YouTube or Spotify link/playlist, or song title")
         .setRequired(true),
     ),
 
@@ -41,9 +41,10 @@ export const playCommand: SlashCommand = {
       },
     });
 
+    const queue = music.getQueue(interaction.guildId);
     await interaction.editReply({
       embeds: [buildPlayResultEmbed(result)],
-      components: result.startedPlayback ? [buildPlayerControlsRow()] : [],
+      components: result.startedPlayback ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
     });
   },
 };

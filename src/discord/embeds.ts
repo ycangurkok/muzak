@@ -9,6 +9,8 @@ import {
 import type {
   ClearResult,
   HistoryEntry,
+  LoopMode,
+  LoopResult,
   MusicTrack,
   PauseResult,
   PlayResult,
@@ -16,6 +18,7 @@ import type {
   QueueSnapshot,
   RestartResult,
   SeekResult,
+  ShuffleResult,
   SkipResult,
 } from "../types/music.js";
 
@@ -32,6 +35,7 @@ export const BUTTON_IDS = {
   togglePause: "muzak:toggle_pause",
   skip: "muzak:skip",
   restart: "muzak:restart",
+  cycleLoop: "muzak:cycle_loop",
 } as const;
 
 export const SELECT_IDS = {
@@ -64,7 +68,15 @@ function trackLink(track: MusicTrack): string {
   return track.uri ? `[${safeTitle}](${track.uri})` : `**${safeTitle}**`;
 }
 
-export function buildPlayerControlsRow(paused = false): ActionRowBuilder<ButtonBuilder> {
+export function buildPlayerControlsRow(
+  paused = false,
+  loopMode: LoopMode = "off",
+): ActionRowBuilder<ButtonBuilder> {
+  const loopLabel =
+    loopMode === "single" ? "Loop: Single" : loopMode === "playlist" ? "Loop: Playlist" : "Loop";
+  const loopEmoji = loopMode === "single" ? "🔂" : "🔁";
+  const loopStyle = loopMode === "off" ? ButtonStyle.Secondary : ButtonStyle.Primary;
+
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId(BUTTON_IDS.prev)
@@ -86,6 +98,11 @@ export function buildPlayerControlsRow(paused = false): ActionRowBuilder<ButtonB
       .setLabel("Restart")
       .setEmoji("🔄")
       .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(BUTTON_IDS.cycleLoop)
+      .setLabel(loopLabel)
+      .setEmoji(loopEmoji)
+      .setStyle(loopStyle),
   );
 }
 
@@ -114,7 +131,7 @@ export function buildPlayResultEmbed(result: PlayResult): EmbedBuilder {
 
   if (result.mode === "playlist") {
     const title = result.startedPlayback ? "Playing Playlist" : "Queued Playlist";
-    const playlistLabel = result.playlistName ? `**${result.playlistName}**` : "YouTube Playlist";
+    const playlistLabel = result.playlistName ? `**${result.playlistName}**` : "Playlist";
     const embed = new EmbedBuilder()
       .setColor(result.startedPlayback ? COLORS.playing : COLORS.queued)
       .setTitle(title)
@@ -258,6 +275,49 @@ export function buildSeekEmbed(result: SeekResult): EmbedBuilder {
   return embed;
 }
 
+export function buildLoopEmbed(result: LoopResult): EmbedBuilder {
+  if (result.mode === "single") {
+    const desc = result.currentTrack
+      ? `Looping single song: ${trackLink(result.currentTrack)}`
+      : "Loop mode set to **Single** (will repeat the current song).";
+    const embed = new EmbedBuilder()
+      .setColor(COLORS.playing)
+      .setTitle("Loop: Single")
+      .setDescription(desc);
+    if (result.currentTrack?.artworkUrl) {
+      embed.setThumbnail(result.currentTrack.artworkUrl);
+    }
+    return embed;
+  }
+
+  if (result.mode === "playlist") {
+    return new EmbedBuilder()
+      .setColor(COLORS.playing)
+      .setTitle("Loop: Playlist")
+      .setDescription("Looping the entire queue/playlist.");
+  }
+
+  return new EmbedBuilder()
+    .setColor(COLORS.primary)
+    .setTitle("Loop: Off")
+    .setDescription("Looping is now disabled.");
+}
+
+export function buildShuffleEmbed(result: ShuffleResult): EmbedBuilder {
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.primary)
+    .setTitle("Queue Shuffled")
+    .setDescription(
+      `Shuffled **${result.shuffledCount}** upcoming tracks.\n` +
+        `Up next: ${trackLink(result.nextTrack)} \`[${formatDuration(result.nextTrack.durationMs, result.nextTrack.isStream)}]\``,
+    );
+
+  if (result.nextTrack.artworkUrl) {
+    embed.setThumbnail(result.nextTrack.artworkUrl);
+  }
+  return embed;
+}
+
 export function buildHistoryEmbed(
   entries: HistoryEntry[],
   filterUserTag?: string | null,
@@ -324,10 +384,17 @@ export function buildQueueEmbed(snapshot: QueueSnapshot): EmbedBuilder {
 
   embed.setDescription(sections.join("\n\n"));
 
+  const footerParts: string[] = [];
+  if (snapshot.loopMode === "single") {
+    footerParts.push("Loop: Single");
+  } else if (snapshot.loopMode === "playlist") {
+    footerParts.push("Loop: Playlist");
+  }
   if (snapshot.previous.length > 0) {
-    embed.setFooter({
-      text: `${snapshot.previous.length} track(s) in session history — use /prev or /history`,
-    });
+    footerParts.push(`${snapshot.previous.length} track(s) in session history — use /prev or /history`);
+  }
+  if (footerParts.length > 0) {
+    embed.setFooter({ text: footerParts.join(" • ") });
   }
 
   return embed;

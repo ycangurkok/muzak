@@ -21,6 +21,8 @@ export interface MusicTrack {
 
 export type SearchLoadType = "track" | "playlist" | "search" | "empty" | "error";
 
+export type LoopMode = "off" | "single" | "playlist";
+
 export interface TrackSearchResult {
   loadType: SearchLoadType;
   tracks: MusicTrack[];
@@ -36,6 +38,7 @@ export interface GuildPlayerAdapter {
   readonly playing: boolean;
   readonly paused: boolean;
   readonly positionMs: number;
+  readonly loopMode: LoopMode;
   readonly currentTrack: MusicTrack | null;
   readonly upcomingTracks: readonly MusicTrack[];
   readonly previousTracks: readonly MusicTrack[];
@@ -52,6 +55,8 @@ export interface GuildPlayerAdapter {
   pause(): Promise<void>;
   resume(): Promise<void>;
   seek(positionMs: number): Promise<void>;
+  setLoopMode(mode: LoopMode): Promise<void>;
+  shuffle(): Promise<number>;
   stopAndClear(): Promise<void>;
   destroy(): Promise<void>;
 }
@@ -108,6 +113,7 @@ export interface QueueSnapshot {
   previous: MusicTrack[];
   playing: boolean;
   paused: boolean;
+  loopMode: LoopMode;
 }
 
 export interface LeaveResult {
@@ -158,6 +164,21 @@ export interface PlayFromHistoryRequest {
   requester: TrackRequesterInfo;
 }
 
+export interface LoopRequest extends VoiceActionRequest {
+  mode?: LoopMode;
+}
+
+export interface LoopResult {
+  mode: LoopMode;
+  previousMode: LoopMode;
+  currentTrack: MusicTrack | null;
+}
+
+export interface ShuffleResult {
+  shuffledCount: number;
+  nextTrack: MusicTrack;
+}
+
 export type MusicErrorCode =
   | "NOT_IN_VOICE"
   | "DIFFERENT_VOICE_CHANNEL"
@@ -169,6 +190,7 @@ export type MusicErrorCode =
   | "INVALID_TIMESTAMP"
   | "TIMESTAMP_OUT_OF_RANGE"
   | "NO_PREVIOUS_TRACK"
+  | "QUEUE_TOO_SHORT"
   | "HISTORY_NOT_FOUND"
   | "INVALID_QUERY"
   | "NO_RESULTS"

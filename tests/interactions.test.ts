@@ -10,12 +10,16 @@ import { HistoryRepository } from "../src/db/historyRepository.js";
 import { BUTTON_IDS, SELECT_IDS } from "../src/discord/embeds.js";
 import { handleInteraction } from "../src/discord/interactions.js";
 import { handlePrefixMessage } from "../src/discord/prefixCommands.js";
-import { lavalinkTrackToMusicTrack } from "../src/music/lavalinkAdapter.js";
+import {
+  lavalinkTrackToMusicTrack,
+  toLavalinkTrack,
+} from "../src/music/lavalinkAdapter.js";
 import { MusicService } from "../src/music/musicService.js";
 import { TrackCache } from "../src/music/trackCache.js";
 import type {
   CreatePlayerParams,
   GuildPlayerAdapter,
+  LoopMode,
   MusicTrack,
   PlayerManagerAdapter,
   TrackRequesterInfo,
@@ -62,6 +66,7 @@ function createInMemoryMusicService() {
       let playing = false;
       let paused = false;
       let positionMs = 0;
+      let loopMode: LoopMode = "off";
       let current: MusicTrack | null = null;
       const upcoming: MusicTrack[] = [];
       const previous: MusicTrack[] = [];
@@ -76,6 +81,7 @@ function createInMemoryMusicService() {
         get playing() { return playing; },
         get paused() { return paused; },
         get positionMs() { return positionMs; },
+        get loopMode() { return loopMode; },
         get currentTrack() { return current; },
         get upcomingTracks() { return upcoming; },
         get previousTracks() { return previous; },
@@ -132,6 +138,21 @@ function createInMemoryMusicService() {
         async seek(pos) {
           positionMs = pos;
         },
+        async setLoopMode(mode) {
+          loopMode = mode;
+        },
+        async shuffle() {
+          if (upcoming.length <= 1) return upcoming.length;
+          if (upcoming.length === 2) {
+            [upcoming[0], upcoming[1]] = [upcoming[1]!, upcoming[0]!];
+          } else {
+            for (let i = upcoming.length - 1; i > 0; i--) {
+              const j = Math.floor(Math.random() * (i + 1));
+              [upcoming[i], upcoming[j]] = [upcoming[j]!, upcoming[i]!];
+            }
+          }
+          return upcoming.length;
+        },
         async stopAndClear() {
           if (current) previous.unshift(current);
           current = null;
@@ -139,6 +160,7 @@ function createInMemoryMusicService() {
           playing = false;
           paused = false;
           positionMs = 0;
+          loopMode = "off";
         },
         async destroy() {
           playersMap.delete(params.guildId);
@@ -178,7 +200,7 @@ test("handleInteraction executes /play, /skip, button prev, and surfaces MusicEr
         user: { id: "u1", tag: "Alice#0001" },
         member: { voice: { channelId: voiceChannelId } },
         options: {
-          getString: (_name: string) => query ?? "",
+          getString: (_name: string) => query ?? null,
           getUser: () => null,
           getInteger: () => null,
         },
@@ -267,11 +289,42 @@ test("handleInteraction executes /play, /skip, button prev, and surfaces MusicEr
       silentLogger,
     );
 
+    // /loop single -> /loop playlist -> cycle button -> off, plus /shuffle
+    await handleInteraction(
+      makeSlashInteraction("loop", "vc-1", "single"),
+      service,
+      silentLogger,
+    );
+    assert.equal(service.getQueue("g1").loopMode, "single");
+
+    await handleInteraction(
+      makeButtonInteraction(BUTTON_IDS.cycleLoop, "vc-1"),
+      service,
+      silentLogger,
+    );
+    assert.equal(service.getQueue("g1").loopMode, "playlist");
+
+    await handleInteraction(
+      makeSlashInteraction("play", "vc-1", "https://youtu.be/three"),
+      service,
+      silentLogger,
+    );
+    await handleInteraction(
+      makeSlashInteraction("shuffle", "vc-1"),
+      service,
+      silentLogger,
+    );
+    assert.deepEqual(
+      [...service.getQueue("g1").upcoming.map((t) => t.identifier)].sort(),
+      ["three", "two"],
+    );
+
     await handleInteraction(
       makeSlashInteraction("clear", "vc-1"),
       service,
       silentLogger,
     );
+    assert.equal(service.getQueue("g1").loopMode, "off");
     assert.equal(service.getQueue("g1").current, null);
     assert.equal(service.getQueue("g1").upcoming.length, 0);
 
@@ -335,7 +388,17 @@ test("handlePrefixMessage handles !play, !skip, and !prev", async () => {
 
     await handlePrefixMessage(makeMessage("!prev"), "!", service, silentLogger);
     assert.equal(service.getQueue("g2").current?.identifier, "first");
-    assert.equal(sent.length, 4);
+
+    await handlePrefixMessage(makeMessage("!play https://youtu.be/third"), "!", service, silentLogger);
+    await handlePrefixMessage(makeMessage("!loop playlist"), "!", service, silentLogger);
+    assert.equal(service.getQueue("g2").loopMode, "playlist");
+
+    await handlePrefixMessage(makeMessage("!shuffle"), "!", service, silentLogger);
+    assert.deepEqual(
+      [...service.getQueue("g2").upcoming.map((t) => t.identifier)].sort(),
+      ["second", "third"],
+    );
+    assert.equal(sent.length, 7);
   } finally {
     db.close();
   }
@@ -390,4 +453,32 @@ test("lavalink-client ManagerUtils.buildTrack round-trips cleanly with lavalinkT
   assert.equal(musicTrack.durationMs, 213_000);
   assert.equal(musicTrack.requester.tag, "Alice#0001");
   assert.equal(utils.isTrack(built), true);
+});
+
+test("toLavalinkTrack builds lazy UnresolvedTrack for encoded-less Spotify playlist tracks while preserving display URI", () => {
+  const utils = new ManagerUtils();
+  const lazySpotifyTrack: MusicTrack = {
+    encoded: "",
+    identifier: "0DiWol3AO6WpXZgp0goxAV",
+    title: "One More Time",
+    author: "Daft Punk",
+    uri: "https://open.spotify.com/track/0DiWol3AO6WpXZgp0goxAV",
+    durationMs: 320_357,
+    artworkUrl: "https://img.example/discovery.jpg",
+    isStream: false,
+    isSeekable: true,
+    sourceName: "spotify",
+    requester: { id: "u1", tag: "Alice#0001" },
+  };
+
+  const built = toLavalinkTrack({ utils }, lazySpotifyTrack);
+  assert.equal(utils.isUnresolvedTrack(built), true);
+  assert.equal(built.info.uri, undefined);
+  assert.equal(built.info.sourceName, "ytmsearch");
+  assert.equal(built.pluginInfo.url, "https://open.spotify.com/track/0DiWol3AO6WpXZgp0goxAV");
+
+  const roundTripped = lavalinkTrackToMusicTrack(built);
+  assert.equal(roundTripped.encoded, "");
+  assert.equal(roundTripped.title, "One More Time");
+  assert.equal(roundTripped.uri, "https://open.spotify.com/track/0DiWol3AO6WpXZgp0goxAV");
 });

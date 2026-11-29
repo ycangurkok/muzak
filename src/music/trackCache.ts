@@ -70,6 +70,8 @@ export class TrackCache {
 function cloneTrackWithRequester(track: MusicTrack, requester: TrackRequesterInfo): MusicTrack {
   return {
     ...track,
+    // Lazy unresolved tracks mutate in place when Lavalink resolves them, so never reuse raw
+    raw: track.encoded ? track.raw : undefined,
     requester: { ...requester },
   };
 }

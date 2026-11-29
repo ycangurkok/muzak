@@ -6,12 +6,15 @@ import {
   buildClearEmbed,
   buildHistoryEmbed,
   buildHistorySelectRow,
+  buildLoopEmbed,
   buildPauseEmbed,
+  buildPlayerControlsRow,
   buildPlayResultEmbed,
   buildPrevEmbed,
   buildQueueEmbed,
   buildRestartEmbed,
   buildSeekEmbed,
+  buildShuffleEmbed,
   buildSkipEmbed,
   formatDuration,
 } from "../src/discord/embeds.js";
@@ -38,6 +41,7 @@ test("Slash command registry exposes all commands with valid JSON", () => {
     "clear",
     "history",
     "leave",
+    "loop",
     "pause",
     "play",
     "prev",
@@ -45,6 +49,7 @@ test("Slash command registry exposes all commands with valid JSON", () => {
     "restart",
     "resume",
     "seek",
+    "shuffle",
     "skip",
   ]);
 
@@ -106,8 +111,30 @@ test("formatDuration and embed builders produce clean Discord payloads", () => {
     previous: [],
     playing: true,
     paused: false,
+    loopMode: "playlist",
   }).toJSON();
   assert.equal(queueEmbed.title, "Queue");
+  assert.ok(queueEmbed.footer?.text.includes("Loop: Playlist"));
+
+  assert.equal(
+    buildLoopEmbed({ mode: "single", previousMode: "off", currentTrack: sampleTrack }).toJSON().title,
+    "Loop: Single",
+  );
+  assert.equal(
+    buildLoopEmbed({ mode: "playlist", previousMode: "single", currentTrack: sampleTrack }).toJSON().title,
+    "Loop: Playlist",
+  );
+  assert.equal(
+    buildLoopEmbed({ mode: "off", previousMode: "playlist", currentTrack: sampleTrack }).toJSON().title,
+    "Loop: Off",
+  );
+
+  const shuffleEmbed = buildShuffleEmbed({ shuffledCount: 4, nextTrack: sampleTrack }).toJSON();
+  assert.equal(shuffleEmbed.title, "Queue Shuffled");
+  assert.ok(shuffleEmbed.description?.includes("4"));
+
+  const controlsJson = buildPlayerControlsRow(false, "single").toJSON();
+  assert.equal(controlsJson.components.length, 5);
 
   assert.equal(
     buildClearEmbed({ stoppedTrack: sampleTrack, clearedCount: 3 }).toJSON().title,

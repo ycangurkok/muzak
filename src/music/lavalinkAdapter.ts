@@ -2,6 +2,7 @@ import {
   LavalinkManager,
   type LavalinkTrack,
   type Player,
+  type RepeatMode,
   type SearchPlatform,
   type Track,
   type UnresolvedTrack,
@@ -12,12 +13,25 @@ import type { Logger } from "../utils/logger.js";
 import type {
   CreatePlayerParams,
   GuildPlayerAdapter,
+  LoopMode,
   MusicTrack,
   PlayerManagerAdapter,
   SearchLoadType,
   TrackRequesterInfo,
   TrackSearchResult,
 } from "../types/music.js";
+
+function repeatModeToLoopMode(mode: RepeatMode): LoopMode {
+  if (mode === "track") return "single";
+  if (mode === "queue") return "playlist";
+  return "off";
+}
+
+function loopModeToRepeatMode(mode: LoopMode): RepeatMode {
+  if (mode === "single") return "track";
+  if (mode === "playlist") return "queue";
+  return "off";
+}
 
 const DEFAULT_REQUESTER: TrackRequesterInfo = {
   id: "unknown",
@@ -43,7 +57,7 @@ export function lavalinkTrackToMusicTrack(track: Track | UnresolvedTrack): Music
     identifier: track.info.identifier ?? "",
     title: track.info.title ?? "Unknown Title",
     author: track.info.author ?? "Unknown Artist",
-    uri: track.info.uri ?? "",
+    uri: track.info.uri ?? track.pluginInfo?.url ?? "",
     durationMs: track.info.duration ?? 0,
     artworkUrl: track.info.artworkUrl ?? null,
     isStream: Boolean(track.info.isStream),
@@ -54,11 +68,39 @@ export function lavalinkTrackToMusicTrack(track: Track | UnresolvedTrack): Music
   };
 }
 
-export function toLavalinkTrack(manager: LavalinkManager, track: MusicTrack): Track | UnresolvedTrack {
-  if (track.raw && (manager.utils.isTrack(track.raw as Track) || manager.utils.isUnresolvedTrack(track.raw as UnresolvedTrack))) {
+export function toLavalinkTrack(
+  manager: Pick<LavalinkManager, "utils">,
+  track: MusicTrack,
+): Track | UnresolvedTrack {
+  if (
+    track.encoded &&
+    track.raw &&
+    (manager.utils.isTrack(track.raw as Track) ||
+      manager.utils.isUnresolvedTrack(track.raw as UnresolvedTrack))
+  ) {
     const existing = track.raw as Track | UnresolvedTrack;
     existing.requester = track.requester;
     return existing;
+  }
+
+  if (!track.encoded) {
+    const unresolved = manager.utils.buildUnresolvedTrack(
+      {
+        title: track.title,
+        author: track.author,
+        duration: track.durationMs || undefined,
+        artworkUrl: track.artworkUrl ?? undefined,
+        sourceName: "ytmsearch" as LavalinkTrack["info"]["sourceName"],
+      },
+      track.requester,
+    );
+    if (track.uri) {
+      unresolved.pluginInfo = {
+        ...unresolved.pluginInfo,
+        url: track.uri,
+      };
+    }
+    return unresolved;
   }
 
   const rawPayload: LavalinkTrack = {
@@ -113,6 +155,10 @@ class LavalinkGuildPlayerAdapter implements GuildPlayerAdapter {
 
   get positionMs(): number {
     return this.player.position;
+  }
+
+  get loopMode(): LoopMode {
+    return repeatModeToLoopMode(this.player.repeatMode);
   }
 
   get currentTrack(): MusicTrack | null {
@@ -210,7 +256,18 @@ class LavalinkGuildPlayerAdapter implements GuildPlayerAdapter {
     await this.player.seek(positionMs);
   }
 
+  async setLoopMode(mode: LoopMode): Promise<void> {
+    await this.player.setRepeatMode(loopModeToRepeatMode(mode));
+  }
+
+  async shuffle(): Promise<number> {
+    return await this.player.queue.shuffle();
+  }
+
   async stopAndClear(): Promise<void> {
+    if (this.player.repeatMode !== "off") {
+      await this.player.setRepeatMode("off");
+    }
     await this.player.stopPlaying(true, false);
   }
 

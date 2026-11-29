@@ -7,6 +7,9 @@ import {
   type HistoryEntry,
   type HistoryQuery,
   type LeaveResult,
+  type LoopMode,
+  type LoopRequest,
+  type LoopResult,
   type MusicTrack,
   type PauseResult,
   type PlayerManagerAdapter,
@@ -18,10 +21,20 @@ import {
   type RestartResult,
   type SeekRequest,
   type SeekResult,
+  type ShuffleResult,
   type SkipResult,
+  type TrackRequesterInfo,
   type TrackSearchResult,
   type VoiceActionRequest,
 } from "../types/music.js";
+import {
+  buildSpotifySearchQuery,
+  parseSpotifyUrl,
+  pickBestMatchingTrack,
+  SpotifyMetadataResolver,
+  type ParsedSpotifyUrl,
+  type SpotifyTrackMeta,
+} from "./spotify.js";
 import { parseSeekTimestamp } from "./timestamp.js";
 import type { TrackCache } from "./trackCache.js";
 import { parseMusicQuery } from "./youtube.js";
@@ -31,6 +44,8 @@ export interface MusicServiceDeps {
   history: HistoryRepository;
   trackCache: TrackCache;
   logger: Logger;
+  spotify?: SpotifyMetadataResolver;
+  spotifyLavaSrcEnabled?: boolean;
 }
 
 export class MusicService {
@@ -38,6 +53,8 @@ export class MusicService {
   private readonly history: HistoryRepository;
   private readonly trackCache: TrackCache;
   private readonly logger: Logger;
+  private readonly spotify: SpotifyMetadataResolver;
+  private readonly spotifyLavaSrcEnabled: boolean;
   /** Per-guild SQLite row ID cursor when walking backward through persisted history via /prev */
   private readonly dbHistoryCursor = new Map<string, number>();
   /** Per-guild mutex chain to serialize queue mutations & playback transitions */
@@ -48,6 +65,8 @@ export class MusicService {
     this.history = deps.history;
     this.trackCache = deps.trackCache;
     this.logger = deps.logger;
+    this.spotify = deps.spotify ?? new SpotifyMetadataResolver();
+    this.spotifyLavaSrcEnabled = deps.spotifyLavaSrcEnabled ?? false;
   }
 
   async play(req: PlayRequest): Promise<PlayResult> {
@@ -57,7 +76,10 @@ export class MusicService {
 
     const trimmedQuery = req.query.trim();
     if (!trimmedQuery) {
-      throw new MusicError("INVALID_QUERY", "Provide a YouTube link or search query.");
+      throw new MusicError(
+        "INVALID_QUERY",
+        "Provide a YouTube or Spotify link, or a search query.",
+      );
     }
 
     if (!this.players.hasUsableNode()) {
@@ -67,7 +89,10 @@ export class MusicService {
       );
     }
 
-    const parsed = parseMusicQuery(trimmedQuery);
+    const parsedSpotify = parseSpotifyUrl(trimmedQuery);
+    const parsed = parsedSpotify ? null : parseMusicQuery(trimmedQuery);
+    const cacheKey = parsedSpotify ? parsedSpotify.cacheKey : parsed!.cacheKey;
+
     let player = this.players.getPlayer(req.guildId);
     let createdNewPlayer = false;
 
@@ -95,16 +120,18 @@ export class MusicService {
     // Run voice channel connect/move and track resolution concurrently!
     const connectTask = this.ensureConnected(player, req.voiceChannelId);
 
-    const cached = this.trackCache.get(parsed.cacheKey, req.requester);
-    let cacheHit = cached !== null;
+    const cached = this.trackCache.get(cacheKey, req.requester);
+    const cacheHit = cached !== null;
 
     const resolveTask: Promise<TrackSearchResult> = cached
       ? Promise.resolve(cached)
-      : player.search(
-          parsed.normalizedQuery,
-          req.requester,
-          parsed.isUrl ? undefined : "ytsearch",
-        );
+      : parsedSpotify
+        ? this.resolveSpotify(player, parsedSpotify, req.requester)
+        : player.search(
+            parsed!.normalizedQuery,
+            req.requester,
+            parsed!.isUrl ? undefined : "ytsearch",
+          );
 
     let searchResult: TrackSearchResult;
     try {
@@ -125,7 +152,7 @@ export class MusicService {
         "SEARCH_FAILED",
         searchResult.exceptionMessage
           ? `Failed to load track: ${searchResult.exceptionMessage}`
-          : "Failed to load track from YouTube.",
+          : "Failed to load track.",
       );
     }
 
@@ -137,7 +164,7 @@ export class MusicService {
     }
 
     if (!cacheHit) {
-      this.trackCache.set(parsed.cacheKey, searchResult);
+      this.trackCache.set(cacheKey, searchResult);
     }
 
     // Reset DB prev-step cursor since user is queuing fresh music
@@ -186,7 +213,8 @@ export class MusicService {
       }
 
       const skippedTrack = current!;
-      const nextTrack = player.upcomingTracks[0] ?? null;
+      const nextTrack =
+        player.upcomingTracks[0] ?? (player.loopMode === "playlist" ? skippedTrack : null);
 
       this.dbHistoryCursor.delete(req.guildId);
       await player.skip();
@@ -243,6 +271,7 @@ export class MusicService {
         previous: [],
         playing: false,
         paused: false,
+        loopMode: "off",
       };
     }
 
@@ -252,6 +281,7 @@ export class MusicService {
       previous: [...player.previousTracks],
       playing: player.playing,
       paused: player.paused,
+      loopMode: player.loopMode,
     };
   }
 
@@ -391,6 +421,50 @@ export class MusicService {
     });
   }
 
+  async setLoop(req: LoopRequest): Promise<LoopResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const hasActivity =
+        player.currentTrack !== null ||
+        player.playing ||
+        player.paused ||
+        player.upcomingTracks.length > 0;
+
+      if (!hasActivity) {
+        throw new MusicError("NOTHING_PLAYING", "Nothing is currently playing.");
+      }
+
+      const previousMode = player.loopMode;
+      const mode = req.mode ?? nextLoopMode(previousMode);
+      await player.setLoopMode(mode);
+
+      return {
+        mode,
+        previousMode,
+        currentTrack: player.currentTrack,
+      };
+    });
+  }
+
+  async shuffle(req: VoiceActionRequest): Promise<ShuffleResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+
+      if (player.upcomingTracks.length < 2) {
+        throw new MusicError(
+          "QUEUE_TOO_SHORT",
+          "Need at least 2 upcoming tracks in the queue to shuffle.",
+        );
+      }
+
+      const shuffledCount = await player.shuffle();
+      return {
+        shuffledCount,
+        nextTrack: player.upcomingTracks[0]!,
+      };
+    });
+  }
+
   getHistory(query: HistoryQuery): HistoryEntry[] {
     const limit = Math.max(1, Math.min(25, Math.floor(query.limit ?? 10)));
     const records = query.requesterId
@@ -491,6 +565,98 @@ export class MusicService {
     }
   }
 
+  private async resolveSpotify(
+    player: GuildPlayerAdapter,
+    parsed: ParsedSpotifyUrl,
+    requester: TrackRequesterInfo,
+  ): Promise<TrackSearchResult> {
+    if (this.spotifyLavaSrcEnabled && parsed.type !== "shortlink") {
+      try {
+        const lavaSrcResult = await player.search(parsed.normalizedUrl, requester);
+        if (
+          lavaSrcResult.loadType !== "error" &&
+          lavaSrcResult.loadType !== "empty" &&
+          lavaSrcResult.tracks.length > 0
+        ) {
+          return lavaSrcResult;
+        }
+      } catch (error) {
+        this.logger.warn("LavaSrc Spotify resolution failed, falling back to embed resolver", {
+          url: parsed.normalizedUrl,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    const collection = await this.spotify.resolve(parsed);
+    const firstItem = collection.items[0]!;
+    const firstResolved = await this.searchBestSpotifyMatch(player, firstItem, requester);
+
+    if (collection.kind === "track") {
+      return {
+        loadType: "track",
+        tracks: [firstResolved],
+        playlistName: null,
+        exceptionMessage: null,
+      };
+    }
+
+    const lazyRest: MusicTrack[] = collection.items.slice(1).map((item) => ({
+      encoded: "",
+      identifier: item.identifier,
+      title: item.title,
+      author: item.author,
+      uri: item.uri,
+      durationMs: item.durationMs,
+      artworkUrl: item.artworkUrl,
+      isStream: false,
+      isSeekable: true,
+      sourceName: "spotify",
+      requester: { ...requester },
+    }));
+
+    return {
+      loadType: "playlist",
+      tracks: [firstResolved, ...lazyRest],
+      playlistName: collection.name,
+      exceptionMessage: null,
+    };
+  }
+
+  private async searchBestSpotifyMatch(
+    player: GuildPlayerAdapter,
+    item: SpotifyTrackMeta,
+    requester: TrackRequesterInfo,
+  ): Promise<MusicTrack> {
+    const query = buildSpotifySearchQuery(item);
+    let result = await player.search(query, requester, "ytmsearch");
+
+    if (
+      result.loadType === "error" ||
+      result.loadType === "empty" ||
+      result.tracks.length === 0
+    ) {
+      result = await player.search(query, requester, "ytsearch");
+    }
+
+    const best =
+      result.loadType === "error" || result.loadType === "empty"
+        ? null
+        : pickBestMatchingTrack(result.tracks, item);
+
+    if (!best) {
+      throw new MusicError(
+        "NO_RESULTS",
+        `Could not find a playable audio stream for "${item.title}" by ${item.author}.`,
+      );
+    }
+
+    return {
+      ...best,
+      artworkUrl: best.artworkUrl ?? item.artworkUrl,
+    };
+  }
+
   private async ensureConnected(
     player: GuildPlayerAdapter,
     targetVoiceChannelId: string,
@@ -575,4 +741,10 @@ export class MusicService {
       }
     }
   }
+}
+
+function nextLoopMode(current: LoopMode): LoopMode {
+  if (current === "off") return "single";
+  if (current === "single") return "playlist";
+  return "off";
 }

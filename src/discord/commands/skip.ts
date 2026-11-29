@@ -28,9 +28,10 @@ export const skipCommand: SlashCommand = {
       voiceChannelId,
     });
 
+    const queue = music.getQueue(interaction.guildId);
     await interaction.editReply({
       embeds: [buildSkipEmbed(result)],
-      components: result.nextTrack ? [buildPlayerControlsRow()] : [],
+      components: result.nextTrack ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
     });
   },
 };

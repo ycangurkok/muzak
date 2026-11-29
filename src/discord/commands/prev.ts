@@ -28,9 +28,10 @@ export const prevCommand: SlashCommand = {
       voiceChannelId,
     });
 
+    const queue = music.getQueue(interaction.guildId);
     await interaction.editReply({
       embeds: [buildPrevEmbed(result)],
-      components: [buildPlayerControlsRow()],
+      components: [buildPlayerControlsRow(false, queue.loopMode)],
     });
   },
 };

@@ -1,5 +1,5 @@
 import type { Message } from "discord.js";
-import { MusicError } from "../types/music.js";
+import { MusicError, type LoopMode } from "../types/music.js";
 import type { MusicService } from "../music/musicService.js";
 import type { Logger } from "../utils/logger.js";
 import {
@@ -8,6 +8,7 @@ import {
   buildHistoryEmbed,
   buildHistorySelectRow,
   buildInfoEmbed,
+  buildLoopEmbed,
   buildPauseEmbed,
   buildPlayerControlsRow,
   buildPlayResultEmbed,
@@ -15,6 +16,7 @@ import {
   buildQueueEmbed,
   buildRestartEmbed,
   buildSeekEmbed,
+  buildShuffleEmbed,
   buildSkipEmbed,
 } from "./embeds.js";
 
@@ -148,7 +150,38 @@ export async function handlePrefixMessage(
         const queue = music.getQueue(message.guildId);
         await message.reply({
           embeds: [buildSeekEmbed(result)],
-          components: [buildPlayerControlsRow(queue.paused)],
+          components: [buildPlayerControlsRow(queue.paused, queue.loopMode)],
+        });
+        return;
+      }
+
+      case "loop":
+      case "repeat":
+      case "l": {
+        const mode = parsePrefixLoopArg(parsed.args);
+        const result = await music.setLoop({
+          guildId: message.guildId,
+          voiceChannelId,
+          mode,
+        });
+        const queue = music.getQueue(message.guildId);
+        await message.reply({
+          embeds: [buildLoopEmbed(result)],
+          components: [buildPlayerControlsRow(queue.paused, result.mode)],
+        });
+        return;
+      }
+
+      case "shuffle":
+      case "sh": {
+        const result = await music.shuffle({
+          guildId: message.guildId,
+          voiceChannelId,
+        });
+        const queue = music.getQueue(message.guildId);
+        await message.reply({
+          embeds: [buildShuffleEmbed(result)],
+          components: [buildPlayerControlsRow(queue.paused, queue.loopMode)],
         });
         return;
       }
@@ -213,4 +246,16 @@ export async function handlePrefixMessage(
 
     await message.reply({ embeds: [buildErrorEmbed(text)] }).catch(() => undefined);
   }
+}
+
+function parsePrefixLoopArg(raw: string): LoopMode | undefined {
+  const arg = raw.trim().toLowerCase();
+  if (!arg) return undefined;
+  if (arg === "single" || arg === "track" || arg === "song" || arg === "1") return "single";
+  if (arg === "playlist" || arg === "queue" || arg === "all") return "playlist";
+  if (arg === "off" || arg === "none" || arg === "disable") return "off";
+  throw new MusicError(
+    "INVALID_QUERY",
+    `Unknown loop mode "${raw.trim()}". Use \`single\`, \`playlist\`, or \`off\`.`,
+  );
 }

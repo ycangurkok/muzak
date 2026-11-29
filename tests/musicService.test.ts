@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import { MuzakDatabase } from "../src/db/database.js";
 import { HistoryRepository } from "../src/db/historyRepository.js";
 import { MusicService } from "../src/music/musicService.js";
+import { SpotifyMetadataResolver } from "../src/music/spotify.js";
 import { TrackCache } from "../src/music/trackCache.js";
 import {
   MusicError,
   type CreatePlayerParams,
   type GuildPlayerAdapter,
+  type LoopMode,
   type MusicTrack,
   type PlayerManagerAdapter,
   type TrackRequesterInfo,
@@ -51,6 +53,7 @@ class FakeGuildPlayer implements GuildPlayerAdapter {
   playing = false;
   paused = false;
   positionMs = 0;
+  loopMode: LoopMode = "off";
   currentTrack: MusicTrack | null = null;
   private upcoming: MusicTrack[] = [];
   private previous: MusicTrack[] = [];
@@ -173,6 +176,23 @@ class FakeGuildPlayer implements GuildPlayerAdapter {
     this.positionMs = positionMs;
   }
 
+  async setLoopMode(mode: LoopMode): Promise<void> {
+    this.loopMode = mode;
+  }
+
+  async shuffle(): Promise<number> {
+    if (this.upcoming.length <= 1) return this.upcoming.length;
+    if (this.upcoming.length === 2) {
+      [this.upcoming[0], this.upcoming[1]] = [this.upcoming[1]!, this.upcoming[0]!];
+    } else {
+      for (let i = this.upcoming.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [this.upcoming[i], this.upcoming[j]] = [this.upcoming[j]!, this.upcoming[i]!];
+      }
+    }
+    return this.upcoming.length;
+  }
+
   async stopAndClear(): Promise<void> {
     if (this.currentTrack) {
       this.previous.unshift(this.currentTrack);
@@ -182,6 +202,7 @@ class FakeGuildPlayer implements GuildPlayerAdapter {
     this.playing = false;
     this.paused = false;
     this.positionMs = 0;
+    this.loopMode = "off";
   }
 
   clearInMemoryPrevious(): void {
@@ -235,6 +256,8 @@ class FakePlayerManager implements PlayerManagerAdapter {
 function createHarness(overrides?: {
   onConnect?: () => Promise<void>;
   onSearch?: (query: string, requester: TrackRequesterInfo, source?: string) => Promise<TrackSearchResult>;
+  spotify?: SpotifyMetadataResolver;
+  spotifyLavaSrcEnabled?: boolean;
 }) {
   const db = new MuzakDatabase(":memory:");
   const history = new HistoryRepository(db.db);
@@ -264,6 +287,8 @@ function createHarness(overrides?: {
     history,
     trackCache,
     logger: silentLogger,
+    spotify: overrides?.spotify,
+    spotifyLavaSrcEnabled: overrides?.spotifyLavaSrcEnabled,
   });
 
   return { db, history, trackCache, players, service };
@@ -867,6 +892,371 @@ test("MVP1 /history queries recent & per-user tracks and replays directly withou
     assert.equal(replayed.track.identifier, "aliceTrack");
     assert.equal(replayed.track.requester.tag, "Carol#0003");
     assert.equal(player.searchCalls, searchesBefore);
+  } finally {
+    db.close();
+  }
+});
+
+test("loop supports single, playlist, off, cycling, and resets on clear", async () => {
+  const { db, players, service } = createHarness();
+  try {
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://youtu.be/loopA",
+      requester: { id: "u1", tag: "Alice" },
+    });
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://youtu.be/loopB",
+      requester: { id: "u1", tag: "Alice" },
+    });
+
+    const player = players.getPlayer("g1")!;
+    assert.equal(service.getQueue("g1").loopMode, "off");
+
+    // Cycle mode when omitted: off -> single -> playlist -> off
+    const c1 = await service.setLoop({ guildId: "g1", voiceChannelId: "vc-1" });
+    assert.equal(c1.previousMode, "off");
+    assert.equal(c1.mode, "single");
+    assert.equal(player.loopMode, "single");
+    assert.equal(service.getQueue("g1").loopMode, "single");
+
+    const c2 = await service.setLoop({ guildId: "g1", voiceChannelId: "vc-1" });
+    assert.equal(c2.previousMode, "single");
+    assert.equal(c2.mode, "playlist");
+    assert.equal(player.loopMode, "playlist");
+
+    const c3 = await service.setLoop({ guildId: "g1", voiceChannelId: "vc-1" });
+    assert.equal(c3.previousMode, "playlist");
+    assert.equal(c3.mode, "off");
+
+    // Explicit mode selection
+    const explicitPlaylist = await service.setLoop({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      mode: "playlist",
+    });
+    assert.equal(explicitPlaylist.mode, "playlist");
+
+    // Skipping the last track while playlist loop is active reports skippedTrack as nextTrack
+    await service.skip({ guildId: "g1", voiceChannelId: "vc-1" }); // now on loopB, upcoming empty
+    const skipLoopingLast = await service.skip({ guildId: "g1", voiceChannelId: "vc-1" });
+    assert.equal(skipLoopingLast.skippedTrack.identifier, "loopB");
+    assert.equal(skipLoopingLast.nextTrack?.identifier, "loopB");
+
+    // Re-queue and verify clear() resets loopMode back to off
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://youtu.be/loopC",
+      requester: { id: "u1", tag: "Alice" },
+    });
+    await service.setLoop({ guildId: "g1", voiceChannelId: "vc-1", mode: "single" });
+    await service.clear({ guildId: "g1", voiceChannelId: "vc-1" });
+    assert.equal(service.getQueue("g1").loopMode, "off");
+
+    // Idle + empty queue rejects loop()
+    await assert.rejects(
+      () => service.setLoop({ guildId: "g1", voiceChannelId: "vc-1", mode: "single" }),
+      (err: unknown) => err instanceof MusicError && err.code === "NOTHING_PLAYING",
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("shuffle randomizes upcoming queue while keeping current track and enforcing size/voice guards", async () => {
+  const { db, players, service } = createHarness();
+  try {
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://youtu.be/now",
+      requester: { id: "u1", tag: "Alice" },
+    });
+
+    // 0 upcoming tracks -> QUEUE_TOO_SHORT
+    await assert.rejects(
+      () => service.shuffle({ guildId: "g1", voiceChannelId: "vc-1" }),
+      (err: unknown) => err instanceof MusicError && err.code === "QUEUE_TOO_SHORT",
+    );
+
+    // 1 upcoming track -> QUEUE_TOO_SHORT
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://youtu.be/q1",
+      requester: { id: "u1", tag: "Alice" },
+    });
+    await assert.rejects(
+      () => service.shuffle({ guildId: "g1", voiceChannelId: "vc-1" }),
+      (err: unknown) => err instanceof MusicError && err.code === "QUEUE_TOO_SHORT",
+    );
+
+    // Add more tracks so queue has [q1, q2, q3, q4]
+    for (const id of ["q2", "q3", "q4"]) {
+      await service.play({
+        guildId: "g1",
+        voiceChannelId: "vc-1",
+        textChannelId: "tc-1",
+        query: `https://youtu.be/${id}`,
+        requester: { id: "u1", tag: "Alice" },
+      });
+    }
+
+    // Wrong voice channel fails
+    await assert.rejects(
+      () => service.shuffle({ guildId: "g1", voiceChannelId: "vc-other" }),
+      (err: unknown) => err instanceof MusicError && err.code === "DIFFERENT_VOICE_CHANNEL",
+    );
+
+    const shuffled = await service.shuffle({ guildId: "g1", voiceChannelId: "vc-1" });
+    const player = players.getPlayer("g1")!;
+
+    assert.equal(shuffled.shuffledCount, 4);
+    assert.equal(player.currentTrack?.identifier, "now");
+    assert.equal(shuffled.nextTrack.identifier, player.upcomingTracks[0]?.identifier);
+    assert.deepEqual(
+      [...player.upcomingTracks.map((t) => t.identifier)].sort(),
+      ["q1", "q2", "q3", "q4"],
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("Spotify single track & playlist links resolve in parallel, fallback ytsearch, lazy-queue playlists, and cache", async () => {
+  let spotifyFetchCount = 0;
+  const searchLog: Array<{ query: string; source?: string }> = [];
+
+  const embedHtml = (entity: Record<string, unknown>) =>
+    `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: { pageProps: { state: { data: { entity } } } },
+    })}</script>`;
+
+  const spotify = new SpotifyMetadataResolver(async (input) => {
+    spotifyFetchCount += 1;
+    const url = String(input);
+    if (url.endsWith("/embed/track/spTrack1")) {
+      return {
+        ok: true,
+        status: 200,
+        url,
+        text: async () =>
+          embedHtml({
+            type: "track",
+            title: "Midnight City",
+            artists: [{ name: "M83" }],
+            duration: 243_000,
+            visualIdentity: { image: [{ url: "https://img.example/m83.jpg" }] },
+          }),
+      } as Response;
+    }
+    if (url.endsWith("/embed/playlist/spList1")) {
+      return {
+        ok: true,
+        status: 200,
+        url,
+        text: async () =>
+          embedHtml({
+            type: "playlist",
+            name: "Synthwave Classics",
+            visualIdentity: { image: [{ url: "https://img.example/synth.jpg" }] },
+            trackList: [
+              { uri: "spotify:track:s1", title: "Nightcall", subtitle: "Kavinsky", duration: 258_000 },
+              { uri: "spotify:track:s2", title: "Resonance", subtitle: "HOME", duration: 212_000 },
+              { uri: "spotify:track:s3", title: "Turbo Killer", subtitle: "Carpenter Brut", duration: 208_000 },
+            ],
+          }),
+      } as Response;
+    }
+    return { ok: false, status: 404, url, text: async () => "" } as Response;
+  });
+
+  const { db, players, service } = createHarness({
+    spotify,
+    onSearch: async (query, requester, source) => {
+      searchLog.push({ query, source });
+      // Force ytmsearch empty for Midnight City to exercise ytsearch fallback
+      if (query.includes("Midnight City") && source === "ytmsearch") {
+        return { loadType: "empty", tracks: [], playlistName: null, exceptionMessage: null };
+      }
+      if (query.includes("Midnight City")) {
+        return {
+          loadType: "search",
+          tracks: [
+            makeTrack("yt-wrong", requester, { durationMs: 120_000 }),
+            makeTrack("yt-m83", requester, { durationMs: 243_200 }),
+          ],
+          playlistName: null,
+          exceptionMessage: null,
+        };
+      }
+      if (query.includes("Nightcall")) {
+        return {
+          loadType: "search",
+          tracks: [makeTrack("yt-nightcall", requester, { durationMs: 258_000 })],
+          playlistName: null,
+          exceptionMessage: null,
+        };
+      }
+      return {
+        loadType: "track",
+        tracks: [makeTrack(query, requester)],
+        playlistName: null,
+        exceptionMessage: null,
+      };
+    },
+  });
+
+  try {
+    // 1. Play single Spotify track link
+    const first = await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://open.spotify.com/track/spTrack1?si=share123",
+      requester: { id: "u1", tag: "Alice" },
+    });
+
+    assert.equal(first.mode, "playing");
+    assert.equal(first.startedPlayback, true);
+    assert.equal(first.track.identifier, "yt-m83");
+    assert.equal(first.track.artworkUrl, "https://img.example/m83.jpg");
+    assert.equal(searchLog.length, 2); // ytmsearch -> ytsearch fallback
+
+    // 2. Queue a Spotify playlist while track #1 is playing:
+    //    only the first track of the playlist is searched immediately; rest are lazy!
+    const plRes = await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://open.spotify.com/playlist/spList1",
+      requester: { id: "u2", tag: "Bob" },
+    });
+
+    assert.equal(plRes.mode, "playlist");
+    assert.equal(plRes.startedPlayback, false);
+    assert.equal(plRes.playlistName, "Synthwave Classics");
+    assert.equal(plRes.addedCount, 3);
+    assert.equal(plRes.track.identifier, "yt-nightcall");
+
+    const player = players.getPlayer("g1")!;
+    assert.equal(player.upcomingTracks.length, 3);
+    assert.equal(player.upcomingTracks[0]?.encoded, "enc-yt-nightcall");
+    assert.equal(player.upcomingTracks[1]?.encoded, "");
+    assert.equal(player.upcomingTracks[1]?.title, "Resonance");
+    assert.equal(player.upcomingTracks[1]?.sourceName, "spotify");
+    assert.equal(player.upcomingTracks[2]?.encoded, "");
+    assert.equal(player.upcomingTracks[2]?.title, "Turbo Killer");
+    // Only Nightcall triggered an upfront search; Resonance and Turbo Killer did NOT
+    assert.equal(searchLog.length, 3);
+
+    // 3. Replaying the same Spotify track link hits TrackCache (no extra Spotify/Lavalink calls)
+    const fetchesBefore = spotifyFetchCount;
+    const searchesBefore = searchLog.length;
+    const cachedPlay = await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "spotify:track:spTrack1",
+      requester: { id: "u3", tag: "Carol" },
+    });
+    assert.equal(cachedPlay.cacheHit, true);
+    assert.equal(cachedPlay.track.identifier, "yt-m83");
+    assert.equal(cachedPlay.track.requester.tag, "Carol");
+    assert.equal(spotifyFetchCount, fetchesBefore);
+    assert.equal(searchLog.length, searchesBefore);
+  } finally {
+    db.close();
+  }
+});
+
+test("Spotify uses LavaSrc directly when enabled and falls back to embed resolver if LavaSrc fails", async () => {
+  let lavaSrcShouldFail = false;
+
+  const spotify = new SpotifyMetadataResolver(async (input) => {
+    const url = String(input);
+    return {
+      ok: true,
+      status: 200,
+      url,
+      text: async () =>
+        `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+          props: {
+            pageProps: {
+              state: {
+                data: {
+                  entity: {
+                    type: "track",
+                    title: "Fallback Song",
+                    artists: [{ name: "Artist" }],
+                    duration: 200_000,
+                  },
+                },
+              },
+            },
+          },
+        })}</script>`,
+    } as Response;
+  });
+
+  const { db, service } = createHarness({
+    spotify,
+    spotifyLavaSrcEnabled: true,
+    onSearch: async (query, requester, source) => {
+      if (query.startsWith("https://open.spotify.com/")) {
+        if (lavaSrcShouldFail) {
+          return {
+            loadType: "error",
+            tracks: [],
+            playlistName: null,
+            exceptionMessage: "Spotify API unavailable",
+          };
+        }
+        return {
+          loadType: "track",
+          tracks: [makeTrack("lavasrc-native", requester)],
+          playlistName: null,
+          exceptionMessage: null,
+        };
+      }
+      assert.equal(source, "ytmsearch");
+      return {
+        loadType: "search",
+        tracks: [makeTrack("embed-fallback", requester, { durationMs: 200_000 })],
+        playlistName: null,
+        exceptionMessage: null,
+      };
+    },
+  });
+
+  try {
+    const r1 = await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://open.spotify.com/track/native1",
+      requester: { id: "u1", tag: "Alice" },
+    });
+    assert.equal(r1.track.identifier, "lavasrc-native");
+
+    lavaSrcShouldFail = true;
+    const r2 = await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://open.spotify.com/track/fallback1",
+      requester: { id: "u1", tag: "Alice" },
+    });
+    assert.equal(r2.track.identifier, "embed-fallback");
   } finally {
     db.close();
   }

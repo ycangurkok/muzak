@@ -10,6 +10,7 @@ import type { Logger } from "../../utils/logger.js";
 import { clearCommand } from "./clear.js";
 import { historyCommand } from "./history.js";
 import { leaveCommand } from "./leave.js";
+import { loopCommand } from "./loop.js";
 import { pauseCommand } from "./pause.js";
 import { playCommand } from "./play.js";
 import { prevCommand } from "./prev.js";
@@ -17,6 +18,7 @@ import { queueCommand } from "./queue.js";
 import { restartCommand } from "./restart.js";
 import { resumeCommand } from "./resume.js";
 import { seekCommand } from "./seek.js";
+import { shuffleCommand } from "./shuffle.js";
 import { skipCommand } from "./skip.js";
 
 export interface SlashCommand {
@@ -32,6 +34,8 @@ export const ALL_COMMANDS: SlashCommand[] = [
   prevCommand,
   restartCommand,
   seekCommand,
+  loopCommand,
+  shuffleCommand,
   clearCommand,
   queueCommand,
   historyCommand,

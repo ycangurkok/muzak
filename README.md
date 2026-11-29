@@ -64,9 +64,9 @@ deno task dev
 ## Project Layout
 
 ```text
-├── docker-compose.yml            # Lavalink v4 + Muzak bot containers
+├── docker-compose.yml            # yt-cipher + Lavalink v4 + Muzak bot containers
 ├── Dockerfile                    # Multi-stage Node.js 22 slim build
-├── lavalink/application.yml      # Lavalink v4 + youtube-source plugin config
+├── lavalink/application.yml      # Lavalink v4 + youtube-source + remoteCipher config
 ├── src/
 │   ├── index.ts                  # Bot bootstrap, Lavalink wiring & shutdown
 │   ├── config.ts                 # Validated environment configuration
@@ -74,14 +74,19 @@ deno task dev
 │   │   ├── database.ts           # SQLite (WAL mode) + schema migrations
 │   │   └── historyRepository.ts  # Guild play history persistence
 │   ├── music/
-│   │   ├── musicService.ts       # Core MVP0 logic (play, queue, skip, prev, leave)
+│   │   ├── musicService.ts       # Core playback, queue, seek, and history orchestration
 │   │   ├── lavalinkAdapter.ts    # Lavalink v4 client adapter
+│   │   ├── timestamp.ts          # MM:SS and HH:MM:SS seek timestamp parser
 │   │   ├── trackCache.ts         # TTL + LRU resolved track cache
 │   │   └── youtube.ts            # YouTube URL normalization & parsing
 │   └── discord/
-│       ├── commands/             # /play, /skip, /prev, /queue, /leave
-│       ├── embeds.ts             # Discord embeds & Prev/Skip button controls
-│       ├── interactions.ts       # Slash command + button interaction router
-│       └── prefixCommands.ts     # Optional !play / !skip / !prev handler
+│       ├── commands/             # /play, /pause, /resume, /skip, /prev, /restart, /seek, /clear, /queue, /history, /leave
+│       ├── embeds.ts             # Discord embeds, button controls & history select menu
+│       ├── interactions.ts       # Slash command, button & select menu router
+│       └── prefixCommands.ts     # Optional ! prefix command handler
 └── tests/                        # Unit & integration test suite
 ```
+
+## Credits
+
+Built collaboratively by [@ycangurkok](https://github.com/ycangurkok) and **Antigravity** (Google DeepMind).

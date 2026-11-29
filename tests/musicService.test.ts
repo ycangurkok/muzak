@@ -264,6 +264,7 @@ function createHarness(overrides?: {
   onSearch?: (query: string, requester: TrackRequesterInfo, source?: string) => Promise<TrackSearchResult>;
   spotify?: SpotifyMetadataResolver;
   spotifyLavaSrcEnabled?: boolean;
+  onPlaybackStateChange?: (guildId: string) => void;
 }) {
   const db = new MuzakDatabase(":memory:");
   const history = new HistoryRepository(db.db);
@@ -295,6 +296,7 @@ function createHarness(overrides?: {
     logger: silentLogger,
     spotify: overrides?.spotify,
     spotifyLavaSrcEnabled: overrides?.spotifyLavaSrcEnabled,
+    onPlaybackStateChange: overrides?.onPlaybackStateChange,
   });
 
   return { db, history, trackCache, players, service };
@@ -1283,6 +1285,50 @@ test("Spotify uses LavaSrc directly when enabled and falls back to embed resolve
       requester: { id: "u1", tag: "Alice" },
     });
     assert.equal(r2.track.identifier, "embed-fallback");
+  } finally {
+    db.close();
+  }
+});
+
+test("MusicService invokes onPlaybackStateChange across playback and queue mutations", async () => {
+  const notifications: string[] = [];
+  const { db, service } = createHarness({
+    onPlaybackStateChange: (guildId) => notifications.push(guildId),
+  });
+
+  try {
+    const requester = { id: "u1", tag: "Alice" };
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://www.youtube.com/watch?v=trk1",
+      requester,
+    });
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://www.youtube.com/watch?v=trk2",
+      requester,
+    });
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://www.youtube.com/watch?v=trk3",
+      requester,
+    });
+
+    await service.pause({ guildId: "g1", voiceChannelId: "vc-1" });
+    await service.resume({ guildId: "g1", voiceChannelId: "vc-1" });
+    await service.setLoop({ guildId: "g1", voiceChannelId: "vc-1", mode: "playlist" });
+    await service.shuffle({ guildId: "g1", voiceChannelId: "vc-1" });
+    await service.clear({ guildId: "g1", voiceChannelId: "vc-1" });
+    await service.leave({ guildId: "g1", voiceChannelId: "vc-1" });
+
+    assert.equal(notifications.length, 9);
+    assert.ok(notifications.every((id) => id === "g1"));
   } finally {
     db.close();
   }

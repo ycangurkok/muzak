@@ -45,6 +45,7 @@ export interface MusicServiceDeps {
   logger: Logger;
   spotify?: SpotifyMetadataResolver;
   spotifyLavaSrcEnabled?: boolean;
+  onPlaybackStateChange?: (guildId: string) => void;
 }
 
 export class MusicService {
@@ -54,6 +55,7 @@ export class MusicService {
   private readonly logger: Logger;
   private readonly spotify: SpotifyMetadataResolver;
   private readonly spotifyLavaSrcEnabled: boolean;
+  private readonly onPlaybackStateChange?: (guildId: string) => void;
   /** Per-guild SQLite row ID cursor when walking backward through persisted history via /prev */
   private readonly dbHistoryCursor = new Map<string, number>();
   /** Per-guild mutex chain to serialize queue mutations & playback transitions */
@@ -66,6 +68,7 @@ export class MusicService {
     this.logger = deps.logger;
     this.spotify = deps.spotify ?? new SpotifyMetadataResolver();
     this.spotifyLavaSrcEnabled = deps.spotifyLavaSrcEnabled ?? false;
+    this.onPlaybackStateChange = deps.onPlaybackStateChange;
   }
 
   async play(req: PlayRequest): Promise<PlayResult> {
@@ -179,6 +182,7 @@ export class MusicService {
 
       if (wasIdle) {
         await player.playNext();
+        this.notifyStateChange(req.guildId);
         return {
           mode: isPlaylist ? "playlist" : "playing",
           track: tracksToAdd[0]!,
@@ -190,6 +194,7 @@ export class MusicService {
         };
       }
 
+      this.notifyStateChange(req.guildId);
       return {
         mode: isPlaylist ? "playlist" : "queued",
         track: tracksToAdd[0]!,
@@ -217,6 +222,7 @@ export class MusicService {
 
       this.dbHistoryCursor.delete(req.guildId);
       await player.skip();
+      this.notifyStateChange(req.guildId);
 
       return {
         skippedTrack,
@@ -252,6 +258,7 @@ export class MusicService {
       }
 
       await player.playTrackNow(previousTrack);
+      this.notifyStateChange(req.guildId);
 
       return {
         track: previousTrack,
@@ -289,6 +296,7 @@ export class MusicService {
     const voiceChannelId = player.voiceChannelId;
     this.dbHistoryCursor.delete(req.guildId);
     await player.destroy();
+    this.notifyStateChange(req.guildId);
     return { voiceChannelId };
   }
 
@@ -307,6 +315,7 @@ export class MusicService {
 
       this.dbHistoryCursor.delete(req.guildId);
       await player.stopAndClear();
+      this.notifyStateChange(req.guildId);
 
       return {
         stoppedTrack,
@@ -328,6 +337,7 @@ export class MusicService {
       }
 
       await player.pause();
+      this.notifyStateChange(req.guildId);
       return {
         track: current!,
         paused: true,
@@ -348,6 +358,7 @@ export class MusicService {
       }
 
       await player.resume();
+      this.notifyStateChange(req.guildId);
       return {
         track: current!,
         paused: false,
@@ -366,10 +377,12 @@ export class MusicService {
 
       if (player.paused) {
         await player.resume();
+        this.notifyStateChange(req.guildId);
         return { track: current!, paused: false };
       }
 
       await player.pause();
+      this.notifyStateChange(req.guildId);
       return { track: current!, paused: true };
     });
   }
@@ -393,6 +406,7 @@ export class MusicService {
       if (player.paused) {
         await player.resume();
         resumed = true;
+        this.notifyStateChange(req.guildId);
       }
 
       return { track, resumed };
@@ -436,6 +450,7 @@ export class MusicService {
       const previousMode = player.loopMode;
       const mode = req.mode ?? nextLoopMode(previousMode);
       await player.setLoopMode(mode);
+      this.notifyStateChange(req.guildId);
 
       return {
         mode,
@@ -457,6 +472,7 @@ export class MusicService {
       }
 
       const shuffledCount = await player.shuffle();
+      this.notifyStateChange(req.guildId);
       return {
         shuffledCount,
         nextTrack: player.upcomingTracks[0]!,
@@ -529,6 +545,7 @@ export class MusicService {
 
       if (wasIdle) {
         await player.playNext();
+        this.notifyStateChange(req.guildId);
         return {
           mode: "playing",
           track: trackToPlay,
@@ -540,6 +557,7 @@ export class MusicService {
         };
       }
 
+      this.notifyStateChange(req.guildId);
       return {
         mode: "queued",
         track: trackToPlay,
@@ -550,6 +568,17 @@ export class MusicService {
         cacheHit: true,
       };
     });
+  }
+
+  private notifyStateChange(guildId: string): void {
+    try {
+      this.onPlaybackStateChange?.(guildId);
+    } catch (error) {
+      this.logger.warn("Playback state change listener failed", {
+        guildId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   recordTrackStarted(guildId: string, track: MusicTrack): void {

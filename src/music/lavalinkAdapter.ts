@@ -418,6 +418,13 @@ export class LavalinkPlayerManagerAdapter implements PlayerManagerAdapter {
     return new LavalinkGuildPlayerAdapter(this.manager, player);
   }
 
+  getAllPlayers(): GuildPlayerAdapter[] {
+    return Array.from(
+      this.manager.players.values(),
+      (player) => new LavalinkGuildPlayerAdapter(this.manager, player),
+    );
+  }
+
   createPlayer(params: CreatePlayerParams): GuildPlayerAdapter {
     const player = this.manager.createPlayer({
       guildId: params.guildId,

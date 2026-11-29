@@ -6,6 +6,7 @@ import { HistoryRepository } from "./db/historyRepository.js";
 import { registerSlashCommands } from "./discord/commands/index.js";
 import { handleInteraction } from "./discord/interactions.js";
 import { handlePrefixMessage } from "./discord/prefixCommands.js";
+import { PresenceManager } from "./discord/presenceManager.js";
 import {
   LavalinkPlayerManagerAdapter,
   lavalinkTrackToMusicTrack,
@@ -33,12 +34,35 @@ async function main(): Promise<void> {
 
   const client = new Client({ intents });
   const lavalinkAdapter = new LavalinkPlayerManagerAdapter(client, config, logger);
+  const presenceManager = new PresenceManager({
+    setBotPresence: (data) => {
+      client.user?.setPresence(data);
+    },
+    getPlayers: () =>
+      lavalinkAdapter.getAllPlayers().map((player) => ({
+        guildId: player.guildId,
+        currentTrack: player.currentTrack,
+        playing: player.playing,
+        paused: player.paused,
+        upcomingCount: player.upcomingTracks.length,
+        loopMode: player.loopMode,
+      })),
+    formatOptions: {
+      prefixCommandsEnabled: config.prefixCommandsEnabled,
+      commandPrefix: config.commandPrefix,
+    },
+    logger,
+  });
+
   const musicService = new MusicService({
     players: lavalinkAdapter,
     history: historyRepo,
     trackCache,
     logger,
     spotifyLavaSrcEnabled: config.spotify.lavaSrcEnabled,
+    onPlaybackStateChange: () => {
+      presenceManager.scheduleSync();
+    },
   });
 
   // Forward raw voice gateway events to Lavalink (required for voice connection handshake)
@@ -54,11 +78,32 @@ async function main(): Promise<void> {
     if (!track) return;
     const normalized = lavalinkTrackToMusicTrack(track);
     musicService.recordTrackStarted(player.guildId, normalized);
+    presenceManager.scheduleSync();
     logger.debug("Track started", {
       guildId: player.guildId,
       title: normalized.title,
       requester: normalized.requester.tag,
     });
+  });
+
+  lavalinkAdapter.manager.on("trackEnd", () => {
+    presenceManager.scheduleSync();
+  });
+
+  lavalinkAdapter.manager.on("queueEnd", () => {
+    presenceManager.scheduleSync();
+  });
+
+  lavalinkAdapter.manager.on("playerClientUpdate", () => {
+    presenceManager.scheduleSync();
+  });
+
+  lavalinkAdapter.manager.on("playerDisconnect", () => {
+    presenceManager.scheduleSync();
+  });
+
+  lavalinkAdapter.manager.on("playerDestroy", () => {
+    presenceManager.scheduleSync();
   });
 
   lavalinkAdapter.manager.on("trackError", (player, track, payload) => {
@@ -127,6 +172,7 @@ async function main(): Promise<void> {
       username: readyClient.user.username,
     });
 
+    presenceManager.syncNow();
     await registerSlashCommands(config, logger);
   });
 
@@ -136,6 +182,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     logger.info("Shutting down Muzak", { signal });
     try {
+      presenceManager.dispose();
       await client.destroy();
       database.close();
     } catch (error) {

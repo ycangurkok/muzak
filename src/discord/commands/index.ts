@@ -7,6 +7,7 @@ import {
 import type { AppConfig } from "../../config.js";
 import type { MusicService } from "../../music/musicService.js";
 import type { Logger } from "../../utils/logger.js";
+import type { PlayerCardManager } from "../playerCardManager.js";
 import { clearCommand } from "./clear.js";
 import { historyCommand } from "./history.js";
 import { leaveCommand } from "./leave.js";
@@ -24,7 +25,11 @@ import { skipCommand } from "./skip.js";
 
 export interface SlashCommand {
   data: SlashCommandOptionsOnlyBuilder;
-  execute(interaction: ChatInputCommandInteraction, music: MusicService): Promise<void>;
+  execute(
+    interaction: ChatInputCommandInteraction,
+    music: MusicService,
+    cards?: PlayerCardManager,
+  ): Promise<void>;
 }
 
 export const ALL_COMMANDS: SlashCommand[] = [

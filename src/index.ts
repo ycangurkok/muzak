@@ -5,6 +5,7 @@ import { MuzakDatabase } from "./db/database.js";
 import { HistoryRepository } from "./db/historyRepository.js";
 import { registerSlashCommands } from "./discord/commands/index.js";
 import { handleInteraction } from "./discord/interactions.js";
+import { PlayerCardManager, toCardMessageHandle } from "./discord/playerCardManager.js";
 import { handlePrefixMessage } from "./discord/prefixCommands.js";
 import { PresenceManager } from "./discord/presenceManager.js";
 import {
@@ -82,6 +83,25 @@ async function main(): Promise<void> {
     },
   });
 
+  const playerCardManager = new PlayerCardManager({
+    getChannel: async (channelId) => {
+      const ch =
+        client.channels.cache.get(channelId) ??
+        (await client.channels.fetch(channelId).catch(() => null));
+      if (ch && "send" in ch && typeof ch.send === "function") {
+        return {
+          send: async (payload) => {
+            const msg = await ch.send(payload);
+            return toCardMessageHandle(msg)!;
+          },
+        };
+      }
+      return null;
+    },
+    getQueue: (guildId) => musicService.getQueue(guildId),
+    logger,
+  });
+
   // Forward raw voice gateway events to Lavalink (required for voice connection handshake)
   client.on(Events.Raw, (packet: { t?: string | null; op?: number }) => {
     if (packet?.t && packet.t !== "PRESENCE_UPDATE") {
@@ -90,12 +110,13 @@ async function main(): Promise<void> {
     void lavalinkAdapter.manager.sendRawData(packet as VoicePacket);
   });
 
-  // Persist every played track into SQLite history
+  // Persist every played track into SQLite history and keep live player card in sync
   lavalinkAdapter.manager.on("trackStart", (player, track) => {
     if (!track) return;
     const normalized = lavalinkTrackToMusicTrack(track);
     musicService.recordTrackStarted(player.guildId, normalized);
     presenceManager.scheduleSync();
+    void playerCardManager.onTrackStart(player.guildId, normalized, player.textChannelId ?? null);
     logger.debug("Track started", {
       guildId: player.guildId,
       title: normalized.title,
@@ -107,20 +128,31 @@ async function main(): Promise<void> {
     presenceManager.scheduleSync();
   });
 
-  lavalinkAdapter.manager.on("queueEnd", () => {
+  lavalinkAdapter.manager.on("queueEnd", (player) => {
     presenceManager.scheduleSync();
+    void playerCardManager.onQueueEnd(player.guildId);
   });
 
   lavalinkAdapter.manager.on("playerClientUpdate", () => {
     presenceManager.scheduleSync();
   });
 
-  lavalinkAdapter.manager.on("playerDisconnect", () => {
+  lavalinkAdapter.manager.on("playerDisconnect", (player) => {
     presenceManager.scheduleSync();
+    void playerCardManager.onPlayerEnded(
+      player.guildId,
+      "Disconnected",
+      "Disconnected from the voice channel.",
+    );
   });
 
-  lavalinkAdapter.manager.on("playerDestroy", () => {
+  lavalinkAdapter.manager.on("playerDestroy", (player) => {
     presenceManager.scheduleSync();
+    void playerCardManager.onPlayerEnded(
+      player.guildId,
+      "Playback Ended",
+      "Player session ended.",
+    );
   });
 
   lavalinkAdapter.manager.on("trackError", (player, track, payload) => {
@@ -168,12 +200,18 @@ async function main(): Promise<void> {
   });
 
   client.on(Events.InteractionCreate, (interaction) => {
-    void handleInteraction(interaction, musicService, logger);
+    void handleInteraction(interaction, musicService, logger, playerCardManager);
   });
 
   if (config.prefixCommandsEnabled) {
     client.on(Events.MessageCreate, (message) => {
-      void handlePrefixMessage(message, config.commandPrefix, musicService, logger);
+      void handlePrefixMessage(
+        message,
+        config.commandPrefix,
+        musicService,
+        logger,
+        playerCardManager,
+      );
     });
   }
 

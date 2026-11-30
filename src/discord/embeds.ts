@@ -29,6 +29,7 @@ export const COLORS = {
   queued: 0x3498db,
   warning: 0xf39c12,
   error: 0xe74c3c,
+  idle: 0x607d8b,
 } as const;
 
 export const BUTTON_IDS = {
@@ -149,6 +150,7 @@ export function buildSearchSelectRow(
 export interface NowPlayingEmbedOptions {
   paused?: boolean;
   loopMode?: LoopMode;
+  upcomingCount?: number;
   actionNote?: string | null;
 }
 
@@ -158,12 +160,21 @@ export function buildNowPlayingEmbed(
 ): EmbedBuilder {
   const paused = options.paused ?? false;
   const loopMode = options.loopMode ?? "off";
+  const upcomingCount = Math.max(0, options.upcomingCount ?? 0);
   const duration = formatDuration(track.durationMs, track.isStream);
 
   const fields = [
     { name: "Channel", value: track.author, inline: true },
     { name: "Duration", value: duration, inline: true },
   ];
+
+  if (upcomingCount > 0) {
+    fields.push({
+      name: "Up Next",
+      value: upcomingCount === 1 ? "1 track" : `${upcomingCount} tracks`,
+      inline: true,
+    });
+  }
 
   if (loopMode !== "off") {
     fields.push({
@@ -186,6 +197,28 @@ export function buildNowPlayingEmbed(
     .setFooter({ text: footerParts.join(" • ") });
 
   if (track.artworkUrl) embed.setThumbnail(track.artworkUrl);
+  return embed;
+}
+
+export function buildFinishedEmbed(
+  title: string,
+  description: string,
+  lastTrack?: MusicTrack | null,
+): EmbedBuilder {
+  const lines: string[] = [];
+  if (lastTrack) {
+    lines.push(`Last played: ${trackLink(lastTrack)}`);
+  }
+  lines.push(description);
+
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.idle)
+    .setTitle(title)
+    .setDescription(lines.join("\n"));
+
+  if (lastTrack?.artworkUrl) {
+    embed.setThumbnail(lastTrack.artworkUrl);
+  }
   return embed;
 }
 

@@ -9,6 +9,7 @@ import { MuzakDatabase } from "../src/db/database.js";
 import { HistoryRepository } from "../src/db/historyRepository.js";
 import { BUTTON_IDS, SELECT_IDS } from "../src/discord/embeds.js";
 import { handleInteraction } from "../src/discord/interactions.js";
+import { PlayerCardManager } from "../src/discord/playerCardManager.js";
 import { handlePrefixMessage } from "../src/discord/prefixCommands.js";
 import {
   lavalinkTrackToMusicTrack,
@@ -279,14 +280,33 @@ test("handleInteraction executes /play, /skip, button prev, and surfaces MusicEr
       silentLogger,
     );
 
-    // Skip via button click
+    // Skip via button click updates in place via deferUpdate
     await handleInteraction(makeButtonInteraction(BUTTON_IDS.skip, "vc-1"), service, silentLogger);
     assert.equal(service.getQueue("g1").current?.identifier, "two");
+    assert.equal(deferCalls[deferCalls.length - 1]?.method, "deferUpdate");
+    const skippedEmbed = (
+      replies[replies.length - 1]?.payload as {
+        embeds: Array<{ toJSON(): { title?: string; description?: string; footer?: { text: string } } }>;
+        components: unknown[];
+      }
+    );
+    assert.equal(skippedEmbed.embeds[0]?.toJSON().title, "Now Playing");
+    assert.ok(skippedEmbed.embeds[0]?.toJSON().footer?.text.includes("Skipped by Alice#0001"));
+    assert.equal(skippedEmbed.components.length, 1);
 
-    // Prev via button click
+    // Prev via button click updates in place via deferUpdate
     await handleInteraction(makeButtonInteraction(BUTTON_IDS.prev, "vc-1"), service, silentLogger);
     assert.equal(service.getQueue("g1").current?.identifier, "one");
     assert.equal(service.getQueue("g1").upcoming[0]?.identifier, "two");
+    assert.equal(deferCalls[deferCalls.length - 1]?.method, "deferUpdate");
+    const prevEmbed = (
+      replies[replies.length - 1]?.payload as {
+        embeds: Array<{ toJSON(): { title?: string; fields?: Array<{ name: string; value: string }>; footer?: { text: string } } }>;
+      }
+    ).embeds[0]?.toJSON();
+    assert.equal(prevEmbed?.title, "Now Playing");
+    assert.ok(prevEmbed?.fields?.some((f) => f.name === "Up Next" && f.value === "1 track"));
+    assert.ok(prevEmbed?.footer?.text.includes("Previous by Alice#0001"));
 
     // User not in voice gets graceful error embed instead of throwing
     await handleInteraction(
@@ -750,3 +770,136 @@ function searchRowFromReply(reply: {
 }) {
   return reply.components[0]!.toJSON().components[0]!;
 }
+
+test("Single Live Player Card: /play registers card, queuing & slash commands sync it without duplicate buttons, and /clear finalizes it", async () => {
+  const { db, service } = createInMemoryMusicService();
+  try {
+    const cardEdits: Array<{ id: string; payload: { embeds?: Array<{ toJSON(): Record<string, unknown> }>; components: unknown[] } }> = [];
+    let msgSeq = 0;
+
+    const makeMessageHandle = (id: string) => ({
+      id,
+      channelId: "tc1",
+      edit: async (payload: { embeds?: Array<{ toJSON(): Record<string, unknown> }>; components: unknown[] }) => {
+        cardEdits.push({ id, payload });
+        return makeMessageHandle(id);
+      },
+    });
+
+    const cards = new PlayerCardManager({
+      getChannel: async () => null,
+      getQueue: (guildId) => service.getQueue(guildId),
+      logger: silentLogger,
+    });
+
+    const replies: Array<{ commandName?: string; components: unknown[]; embeds: Array<{ toJSON(): Record<string, unknown> }> }> = [];
+
+    const makeSlash = (commandName: string, query?: string): Interaction => {
+      let deferred = false;
+      return {
+        guildId: "g1",
+        channelId: "tc1",
+        commandName,
+        user: { id: "u1", tag: "Alice#0001" },
+        member: { voice: { channelId: "vc-1" } },
+        options: {
+          getString: (_name: string) => query ?? null,
+          getUser: () => null,
+          getInteger: () => null,
+        },
+        get deferred() { return deferred; },
+        replied: false,
+        isChatInputCommand: () => true,
+        isButton: () => false,
+        isStringSelectMenu: () => false,
+        isRepliable: () => true,
+        deferReply: async () => { deferred = true; },
+        reply: async () => {},
+        editReply: async (payload: { embeds: Array<{ toJSON(): Record<string, unknown> }>; components?: unknown[] }) => {
+          const id = `msg-${++msgSeq}`;
+          replies.push({
+            commandName,
+            embeds: payload.embeds,
+            components: payload.components ?? [],
+          });
+          return makeMessageHandle(id);
+        },
+        followUp: async () => {},
+      } as unknown as Interaction;
+    };
+
+    // 1. First /play registers msg-1 with control buttons
+    await handleInteraction(makeSlash("play", "https://youtu.be/song1"), service, silentLogger, cards);
+    assert.equal(cards.hasActiveCard("g1"), true);
+    assert.equal(replies[0]?.components.length, 1);
+
+    // 2. Second /play queues song2 -> reply has no buttons, msg-1 is edited to show Up Next: 1 track
+    await handleInteraction(makeSlash("play", "https://youtu.be/song2"), service, silentLogger, cards);
+    assert.equal(replies[1]?.components.length, 0);
+    assert.equal(cardEdits.length, 1);
+    assert.equal(cardEdits[0]?.id, "msg-1");
+    const fields1 = (cardEdits[0]?.payload.embeds?.[0]?.toJSON().fields as Array<{ name: string; value: string }>) ?? [];
+    assert.ok(fields1.some((f) => f.name === "Up Next" && f.value === "1 track"));
+
+    // 3. /pause syncs msg-1 in place without adding duplicate buttons to /pause reply
+    await handleInteraction(makeSlash("pause"), service, silentLogger, cards);
+    assert.equal(replies[2]?.components.length, 0);
+    assert.equal(cardEdits.length, 2);
+    assert.equal(cardEdits[1]?.payload.embeds?.[0]?.toJSON().title, "Paused");
+
+    // 4. /loop playlist syncs msg-1 in place without adding duplicate buttons to /loop reply
+    await handleInteraction(makeSlash("loop", "playlist"), service, silentLogger, cards);
+    assert.equal(replies[3]?.components.length, 0);
+    assert.equal(cardEdits.length, 3);
+    const fields3 = (cardEdits[2]?.payload.embeds?.[0]?.toJSON().fields as Array<{ name: string; value: string }>) ?? [];
+    assert.ok(fields3.some((f) => f.name === "Loop" && f.value.includes("Playlist")));
+
+    // 5. Skipping song1 -> song2 updates card in place; skipping song2 (last) renders Playback Finished
+    const makeBtn = (customId: string): Interaction =>
+      ({
+        guildId: "g1",
+        channelId: "tc1",
+        customId,
+        user: { id: "u1", tag: "Alice#0001" },
+        member: { voice: { channelId: "vc-1" } },
+        deferred: false,
+        replied: false,
+        isChatInputCommand: () => false,
+        isButton: () => true,
+        isStringSelectMenu: () => false,
+        isRepliable: () => true,
+        deferReply: async () => {},
+        deferUpdate: async () => {},
+        reply: async () => {},
+        editReply: async (payload: { embeds: Array<{ toJSON(): Record<string, unknown> }>; components?: unknown[] }) => {
+          replies.push({ embeds: payload.embeds, components: payload.components ?? [] });
+          return makeMessageHandle("msg-1");
+        },
+        followUp: async () => {},
+      }) as unknown as Interaction;
+
+    await handleInteraction(makeBtn(BUTTON_IDS.skip), service, silentLogger, cards);
+    assert.equal(cards.hasActiveCard("g1"), true);
+    assert.equal(replies.at(-1)?.embeds[0]?.toJSON().title, "Now Playing");
+
+    // Disable playlist loop first (playlist -> off), then skipping song2 finishes playback
+    await handleInteraction(makeBtn(BUTTON_IDS.cycleLoop), service, silentLogger, cards);
+    assert.equal(service.getQueue("g1").loopMode, "off");
+
+    await handleInteraction(makeBtn(BUTTON_IDS.skip), service, silentLogger, cards);
+    assert.equal(cards.hasActiveCard("g1"), false);
+    assert.equal(replies.at(-1)?.embeds[0]?.toJSON().title, "Playback Finished");
+    assert.deepEqual(replies.at(-1)?.components, []);
+
+    await handleInteraction(makeSlash("play", "https://youtu.be/song3"), service, silentLogger, cards);
+    assert.equal(cards.hasActiveCard("g1"), true);
+
+    // 6. /clear finalizes msg-1 and clears components
+    await handleInteraction(makeSlash("clear"), service, silentLogger, cards);
+    assert.equal(cards.hasActiveCard("g1"), false);
+    assert.equal(cardEdits.at(-1)?.payload.embeds?.[0]?.toJSON().title, "Queue Cleared");
+    assert.deepEqual(cardEdits.at(-1)?.payload.components, []);
+  } finally {
+    db.close();
+  }
+});

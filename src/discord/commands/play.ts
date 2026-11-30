@@ -5,6 +5,7 @@ import {
 } from "discord.js";
 import type { MusicService } from "../../music/musicService.js";
 import { buildPlayerControlsRow, buildPlayResultEmbed } from "../embeds.js";
+import { toCardMessageHandle, type PlayerCardManager } from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
 export const playCommand: SlashCommand = {
@@ -18,33 +19,59 @@ export const playCommand: SlashCommand = {
         .setRequired(true),
     ),
 
-  async execute(interaction: ChatInputCommandInteraction, music: MusicService): Promise<void> {
+  async execute(
+    interaction: ChatInputCommandInteraction,
+    music: MusicService,
+    cards?: PlayerCardManager,
+  ): Promise<void> {
     if (!interaction.guildId) {
       await interaction.reply({ content: "This command only works in a server.", ephemeral: true });
       return;
     }
 
+    const guildId = interaction.guildId;
     const member = interaction.member as GuildMember | null;
     const voiceChannelId = member?.voice?.channelId ?? null;
     const query = interaction.options.getString("query", true);
 
     await interaction.deferReply();
 
-    const result = await music.play({
-      guildId: interaction.guildId,
-      voiceChannelId,
-      textChannelId: interaction.channelId,
-      query,
-      requester: {
-        id: interaction.user.id,
-        tag: interaction.user.tag,
+    const runPlay = async (
+      scope?: {
+        register: (handle: ReturnType<typeof toCardMessageHandle>, track: any) => Promise<void>;
+        sync: () => Promise<void>;
       },
-    });
+    ) => {
+      const result = await music.play({
+        guildId,
+        voiceChannelId,
+        textChannelId: interaction.channelId,
+        query,
+        requester: {
+          id: interaction.user.id,
+          tag: interaction.user.tag,
+        },
+      });
 
-    const queue = music.getQueue(interaction.guildId);
-    await interaction.editReply({
-      embeds: [buildPlayResultEmbed(result)],
-      components: result.startedPlayback ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
-    });
+      const queue = music.getQueue(guildId);
+      const replyMsg = await interaction.editReply({
+        embeds: [buildPlayResultEmbed(result)],
+        components: result.startedPlayback ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
+      });
+
+      if (scope) {
+        if (result.startedPlayback) {
+          await scope.register(toCardMessageHandle(replyMsg), result.track);
+        } else {
+          await scope.sync();
+        }
+      }
+    };
+
+    if (cards) {
+      await cards.runCommand(guildId, (scope) => runPlay(scope));
+    } else {
+      await runPlay();
+    }
   },
 };

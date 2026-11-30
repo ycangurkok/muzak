@@ -12,13 +12,29 @@ import {
   BUTTON_IDS,
   SELECT_IDS,
   buildErrorEmbed,
+  buildFinishedEmbed,
   buildLoopEmbed,
   buildNowPlayingEmbed,
   buildPlayerControlsRow,
   buildPlayResultEmbed,
-  buildPrevEmbed,
-  buildSkipEmbed,
 } from "./embeds.js";
+import {
+  buildPlayerCardRenderKey,
+  toCardMessageHandle,
+  type PlayerCardCommandScope,
+  type PlayerCardManager,
+} from "./playerCardManager.js";
+
+async function runWithCardScope<T>(
+  cards: PlayerCardManager | undefined,
+  guildId: string,
+  fn: (scope: PlayerCardCommandScope | null) => Promise<T>,
+): Promise<T> {
+  if (!cards) {
+    return fn(null);
+  }
+  return cards.runCommand(guildId, (scope) => fn(scope));
+}
 
 async function respondWithError(
   interaction: { deferred: boolean; replied: boolean; reply: Function; editReply: Function; followUp: Function },
@@ -38,117 +54,203 @@ async function respondWithError(
 async function handleButtonInteraction(
   interaction: ButtonInteraction,
   music: MusicService,
+  cards: PlayerCardManager | undefined,
   onDeferredUpdate: () => void,
 ): Promise<void> {
   if (!interaction.guildId) return;
+  const guildId = interaction.guildId;
 
   const member = interaction.member as GuildMember | null;
   const voiceChannelId = member?.voice?.channelId ?? null;
 
-  if (interaction.customId === BUTTON_IDS.skip) {
-    await interaction.deferReply();
-    const result = await music.skip({
-      guildId: interaction.guildId,
-      voiceChannelId,
-    });
-    const queue = music.getQueue(interaction.guildId);
-    await interaction.editReply({
-      embeds: [buildSkipEmbed(result)],
-      components: result.nextTrack ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
-    });
-    return;
-  }
-
-  if (interaction.customId === BUTTON_IDS.prev) {
-    await interaction.deferReply();
-    const result = await music.prev({
-      guildId: interaction.guildId,
-      voiceChannelId,
-    });
-    const queue = music.getQueue(interaction.guildId);
-    await interaction.editReply({
-      embeds: [buildPrevEmbed(result)],
-      components: [buildPlayerControlsRow(false, queue.loopMode)],
-    });
-    return;
-  }
-
-  if (interaction.customId === BUTTON_IDS.togglePause) {
-    await interaction.deferUpdate();
-    onDeferredUpdate();
-    const result = await music.togglePause({
-      guildId: interaction.guildId,
-      voiceChannelId,
-    });
-    const queue = music.getQueue(interaction.guildId);
-    const actionNote = `${result.paused ? "Paused" : "Resumed"} by ${interaction.user.tag}`;
-    await interaction.editReply({
-      embeds: [
-        buildNowPlayingEmbed(result.track, {
-          paused: result.paused,
-          loopMode: queue.loopMode,
+  await runWithCardScope(cards, guildId, async (scope) => {
+    if (interaction.customId === BUTTON_IDS.skip) {
+      await interaction.deferUpdate();
+      onDeferredUpdate();
+      const result = await music.skip({
+        guildId,
+        voiceChannelId,
+      });
+      const queue = music.getQueue(guildId);
+      if (result.nextTrack) {
+        const actionNote = `Skipped by ${interaction.user.tag}`;
+        const renderKey = buildPlayerCardRenderKey(
+          result.nextTrack,
+          false,
+          queue.loopMode,
+          queue.upcoming.length,
           actionNote,
-        }),
-      ],
-      components: [buildPlayerControlsRow(result.paused, queue.loopMode)],
-    });
-    return;
-  }
+        );
+        const msg = await interaction.editReply({
+          embeds: [
+            buildNowPlayingEmbed(result.nextTrack, {
+              paused: false,
+              loopMode: queue.loopMode,
+              upcomingCount: queue.upcoming.length,
+              actionNote,
+            }),
+          ],
+          components: [buildPlayerControlsRow(false, queue.loopMode)],
+        });
+        await scope?.markUpdated(toCardMessageHandle(msg), result.nextTrack, renderKey);
+      } else {
+        await interaction.editReply({
+          embeds: [
+            buildFinishedEmbed(
+              "Playback Finished",
+              "Queue is now empty.",
+              result.skippedTrack,
+            ),
+          ],
+          components: [],
+        });
+        scope?.clearTracked();
+      }
+      return;
+    }
 
-  if (interaction.customId === BUTTON_IDS.restart) {
-    await interaction.deferUpdate();
-    onDeferredUpdate();
-    const result = await music.restart({
-      guildId: interaction.guildId,
-      voiceChannelId,
-    });
-    const queue = music.getQueue(interaction.guildId);
-    const actionNote = result.resumed
-      ? `Restarted & resumed by ${interaction.user.tag}`
-      : `Restarted from 0:00 by ${interaction.user.tag}`;
-    await interaction.editReply({
-      embeds: [
-        buildNowPlayingEmbed(result.track, {
-          paused: false,
-          loopMode: queue.loopMode,
-          actionNote,
-        }),
-      ],
-      components: [buildPlayerControlsRow(false, queue.loopMode)],
-    });
-    return;
-  }
+    if (interaction.customId === BUTTON_IDS.prev) {
+      await interaction.deferUpdate();
+      onDeferredUpdate();
+      const result = await music.prev({
+        guildId,
+        voiceChannelId,
+      });
+      const queue = music.getQueue(guildId);
+      const actionNote = result.fromDatabaseHistory
+        ? `Previous (history) by ${interaction.user.tag}`
+        : `Previous by ${interaction.user.tag}`;
+      const renderKey = buildPlayerCardRenderKey(
+        result.track,
+        false,
+        queue.loopMode,
+        queue.upcoming.length,
+        actionNote,
+      );
+      const msg = await interaction.editReply({
+        embeds: [
+          buildNowPlayingEmbed(result.track, {
+            paused: false,
+            loopMode: queue.loopMode,
+            upcomingCount: queue.upcoming.length,
+            actionNote,
+          }),
+        ],
+        components: [buildPlayerControlsRow(false, queue.loopMode)],
+      });
+      await scope?.markUpdated(toCardMessageHandle(msg), result.track, renderKey);
+      return;
+    }
 
-  if (interaction.customId === BUTTON_IDS.cycleLoop) {
-    await interaction.deferUpdate();
-    onDeferredUpdate();
-    const result = await music.setLoop({
-      guildId: interaction.guildId,
-      voiceChannelId,
-    });
-    const queue = music.getQueue(interaction.guildId);
-    const currentTrack = queue.current ?? result.currentTrack;
-    const loopLabel =
-      result.mode === "single" ? "Single" : result.mode === "playlist" ? "Playlist" : "Off";
-    const embed = currentTrack
-      ? buildNowPlayingEmbed(currentTrack, {
-          paused: queue.paused,
-          loopMode: result.mode,
-          actionNote: `Loop: ${loopLabel} (by ${interaction.user.tag})`,
-        })
-      : buildLoopEmbed(result);
-    await interaction.editReply({
-      embeds: [embed],
-      components: [buildPlayerControlsRow(queue.paused, result.mode)],
-    });
-  }
+    if (interaction.customId === BUTTON_IDS.togglePause) {
+      await interaction.deferUpdate();
+      onDeferredUpdate();
+      const result = await music.togglePause({
+        guildId,
+        voiceChannelId,
+      });
+      const queue = music.getQueue(guildId);
+      const actionNote = `${result.paused ? "Paused" : "Resumed"} by ${interaction.user.tag}`;
+      const renderKey = buildPlayerCardRenderKey(
+        result.track,
+        result.paused,
+        queue.loopMode,
+        queue.upcoming.length,
+        actionNote,
+      );
+      const msg = await interaction.editReply({
+        embeds: [
+          buildNowPlayingEmbed(result.track, {
+            paused: result.paused,
+            loopMode: queue.loopMode,
+            upcomingCount: queue.upcoming.length,
+            actionNote,
+          }),
+        ],
+        components: [buildPlayerControlsRow(result.paused, queue.loopMode)],
+      });
+      await scope?.markUpdated(toCardMessageHandle(msg), result.track, renderKey);
+      return;
+    }
+
+    if (interaction.customId === BUTTON_IDS.restart) {
+      await interaction.deferUpdate();
+      onDeferredUpdate();
+      const result = await music.restart({
+        guildId,
+        voiceChannelId,
+      });
+      const queue = music.getQueue(guildId);
+      const actionNote = result.resumed
+        ? `Restarted & resumed by ${interaction.user.tag}`
+        : `Restarted from 0:00 by ${interaction.user.tag}`;
+      const renderKey = buildPlayerCardRenderKey(
+        result.track,
+        false,
+        queue.loopMode,
+        queue.upcoming.length,
+        actionNote,
+      );
+      const msg = await interaction.editReply({
+        embeds: [
+          buildNowPlayingEmbed(result.track, {
+            paused: false,
+            loopMode: queue.loopMode,
+            upcomingCount: queue.upcoming.length,
+            actionNote,
+          }),
+        ],
+        components: [buildPlayerControlsRow(false, queue.loopMode)],
+      });
+      await scope?.markUpdated(toCardMessageHandle(msg), result.track, renderKey);
+      return;
+    }
+
+    if (interaction.customId === BUTTON_IDS.cycleLoop) {
+      await interaction.deferUpdate();
+      onDeferredUpdate();
+      const result = await music.setLoop({
+        guildId,
+        voiceChannelId,
+      });
+      const queue = music.getQueue(guildId);
+      const currentTrack = queue.current ?? result.currentTrack;
+      const loopLabel =
+        result.mode === "single" ? "Single" : result.mode === "playlist" ? "Playlist" : "Off";
+      const actionNote = `Loop: ${loopLabel} (by ${interaction.user.tag})`;
+      const embed = currentTrack
+        ? buildNowPlayingEmbed(currentTrack, {
+            paused: queue.paused,
+            loopMode: result.mode,
+            upcomingCount: queue.upcoming.length,
+            actionNote,
+          })
+        : buildLoopEmbed(result);
+      const renderKey = currentTrack
+        ? buildPlayerCardRenderKey(
+            currentTrack,
+            queue.paused,
+            result.mode,
+            queue.upcoming.length,
+            actionNote,
+          )
+        : `nolive|${result.mode}`;
+      const msg = await interaction.editReply({
+        embeds: [embed],
+        components: [buildPlayerControlsRow(queue.paused, result.mode)],
+      });
+      await scope?.markUpdated(toCardMessageHandle(msg), currentTrack ?? null, renderKey);
+    }
+  });
 }
 
 async function handleSelectMenuInteraction(
   interaction: StringSelectMenuInteraction,
   music: MusicService,
+  cards: PlayerCardManager | undefined,
 ): Promise<void> {
   if (!interaction.guildId) return;
+  const guildId = interaction.guildId;
 
   const member = interaction.member as GuildMember | null;
   const voiceChannelId = member?.voice?.channelId ?? null;
@@ -166,18 +268,28 @@ async function handleSelectMenuInteraction(
 
     await interaction.deferReply();
 
-    const result = await music.playFromHistory({
-      guildId: interaction.guildId,
-      voiceChannelId,
-      textChannelId: interaction.channelId,
-      historyId,
-      requester,
-    });
+    await runWithCardScope(cards, guildId, async (scope) => {
+      const result = await music.playFromHistory({
+        guildId,
+        voiceChannelId,
+        textChannelId: interaction.channelId,
+        historyId,
+        requester,
+      });
 
-    const queue = music.getQueue(interaction.guildId);
-    await interaction.editReply({
-      embeds: [buildPlayResultEmbed(result)],
-      components: result.startedPlayback ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
+      const queue = music.getQueue(guildId);
+      const showControls = result.startedPlayback || !scope?.hasActiveCard();
+      const msg = await interaction.editReply({
+        embeds: [buildPlayResultEmbed(result)],
+        components: showControls && result.startedPlayback
+          ? [buildPlayerControlsRow(false, queue.loopMode)]
+          : [],
+      });
+      if (result.startedPlayback) {
+        await scope?.register(toCardMessageHandle(msg), result.track);
+      } else {
+        await scope?.sync();
+      }
     });
     return;
   }
@@ -195,19 +307,29 @@ async function handleSelectMenuInteraction(
 
     await interaction.deferReply();
 
-    const result = await music.playFromSearch({
-      guildId: interaction.guildId,
-      voiceChannelId,
-      textChannelId: interaction.channelId,
-      searchId,
-      index,
-      requester,
-    });
+    await runWithCardScope(cards, guildId, async (scope) => {
+      const result = await music.playFromSearch({
+        guildId,
+        voiceChannelId,
+        textChannelId: interaction.channelId,
+        searchId,
+        index,
+        requester,
+      });
 
-    const queue = music.getQueue(interaction.guildId);
-    await interaction.editReply({
-      embeds: [buildPlayResultEmbed(result)],
-      components: result.startedPlayback ? [buildPlayerControlsRow(false, queue.loopMode)] : [],
+      const queue = music.getQueue(guildId);
+      const showControls = result.startedPlayback || !scope?.hasActiveCard();
+      const msg = await interaction.editReply({
+        embeds: [buildPlayResultEmbed(result)],
+        components: showControls && result.startedPlayback
+          ? [buildPlayerControlsRow(false, queue.loopMode)]
+          : [],
+      });
+      if (result.startedPlayback) {
+        await scope?.register(toCardMessageHandle(msg), result.track);
+      } else {
+        await scope?.sync();
+      }
     });
   }
 }
@@ -216,6 +338,7 @@ export async function handleInteraction(
   interaction: Interaction,
   music: MusicService,
   logger: Logger,
+  cards?: PlayerCardManager,
 ): Promise<void> {
   const startedAt = performance.now();
   let deferredUpdate = false;
@@ -231,7 +354,7 @@ export async function handleInteraction(
         logger.warn("Unknown slash command received", { command: interaction.commandName });
         return;
       }
-      await command.execute(interaction, music);
+      await command.execute(interaction, music, cards);
       logger.info("Completed slash command", {
         command: interaction.commandName,
         elapsedMs: Math.round(performance.now() - startedAt),
@@ -245,7 +368,7 @@ export async function handleInteraction(
         guildId: interaction.guildId,
         user: interaction.user.tag,
       });
-      await handleButtonInteraction(interaction, music, () => {
+      await handleButtonInteraction(interaction, music, cards, () => {
         deferredUpdate = true;
       });
       return;
@@ -257,7 +380,7 @@ export async function handleInteraction(
         guildId: interaction.guildId,
         user: interaction.user.tag,
       });
-      await handleSelectMenuInteraction(interaction, music);
+      await handleSelectMenuInteraction(interaction, music, cards);
     }
   } catch (error) {
     const isKnown = error instanceof MusicError;

@@ -4,7 +4,8 @@ import {
   type GuildMember,
 } from "discord.js";
 import type { MusicService } from "../../music/musicService.js";
-import { buildPlayerControlsRow, buildSeekEmbed } from "../embeds.js";
+import { buildSeekEmbed, formatDuration } from "../embeds.js";
+import { replyWithPlayerCardSync, type PlayerCardManager } from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
 export const seekCommand: SlashCommand = {
@@ -18,12 +19,17 @@ export const seekCommand: SlashCommand = {
         .setRequired(true),
     ),
 
-  async execute(interaction: ChatInputCommandInteraction, music: MusicService): Promise<void> {
+  async execute(
+    interaction: ChatInputCommandInteraction,
+    music: MusicService,
+    cards?: PlayerCardManager,
+  ): Promise<void> {
     if (!interaction.guildId) {
       await interaction.reply({ content: "This command only works in a server.", ephemeral: true });
       return;
     }
 
+    const guildId = interaction.guildId;
     const member = interaction.member as GuildMember | null;
     const voiceChannelId = member?.voice?.channelId ?? null;
     const timestamp = interaction.options.getString("timestamp", true);
@@ -31,15 +37,24 @@ export const seekCommand: SlashCommand = {
     await interaction.deferReply();
 
     const result = await music.seek({
-      guildId: interaction.guildId,
+      guildId,
       voiceChannelId,
       timestamp,
     });
 
-    const queue = music.getQueue(interaction.guildId);
-    await interaction.editReply({
-      embeds: [buildSeekEmbed(result)],
-      components: [buildPlayerControlsRow(queue.paused, queue.loopMode)],
+    const queue = music.getQueue(guildId);
+    await replyWithPlayerCardSync({
+      cards,
+      guildId,
+      track: result.track,
+      paused: queue.paused,
+      loopMode: queue.loopMode,
+      actionNote: `Seeked to ${formatDuration(result.positionMs)} by ${interaction.user.tag}`,
+      sendReply: (components) =>
+        interaction.editReply({
+          embeds: [buildSeekEmbed(result)],
+          components,
+        }),
     });
   },
 };

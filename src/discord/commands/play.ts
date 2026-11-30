@@ -5,7 +5,11 @@ import {
 } from "discord.js";
 import type { MusicService } from "../../music/musicService.js";
 import { buildPlayerControlsRow, buildPlayResultEmbed } from "../embeds.js";
-import { toCardMessageHandle, type PlayerCardManager } from "../playerCardManager.js";
+import {
+  toCardMessageHandle,
+  type PlayerCardCommandScope,
+  type PlayerCardManager,
+} from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
 export const playCommand: SlashCommand = {
@@ -36,12 +40,7 @@ export const playCommand: SlashCommand = {
 
     await interaction.deferReply();
 
-    const runPlay = async (
-      scope?: {
-        register: (handle: ReturnType<typeof toCardMessageHandle>, track: any) => Promise<void>;
-        sync: () => Promise<void>;
-      },
-    ) => {
+    const runPlay = async (scope?: PlayerCardCommandScope) => {
       const result = await music.play({
         guildId,
         voiceChannelId,
@@ -63,7 +62,11 @@ export const playCommand: SlashCommand = {
         if (result.startedPlayback) {
           await scope.register(toCardMessageHandle(replyMsg), result.track);
         } else {
-          await scope.sync();
+          await scope.sync({
+            floatIfBuried: true,
+            forceFloat: true,
+            channelId: interaction.channelId,
+          });
         }
       }
     };

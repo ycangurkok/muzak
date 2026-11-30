@@ -5,7 +5,11 @@ import {
 } from "discord.js";
 import type { MusicService } from "../../music/musicService.js";
 import { buildPlayerControlsRow, buildPrevEmbed } from "../embeds.js";
-import { toCardMessageHandle, type PlayerCardManager } from "../playerCardManager.js";
+import {
+  toCardMessageHandle,
+  type PlayerCardCommandScope,
+  type PlayerCardManager,
+} from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
 export const prevCommand: SlashCommand = {
@@ -29,13 +33,7 @@ export const prevCommand: SlashCommand = {
 
     await interaction.deferReply();
 
-    const runPrev = async (
-      scope?: {
-        hasActiveCard: () => boolean;
-        register: (handle: ReturnType<typeof toCardMessageHandle>, track: any) => Promise<void>;
-        sync: (actionNote?: string | null) => Promise<void>;
-      },
-    ) => {
+    const runPrev = async (scope?: PlayerCardCommandScope) => {
       const result = await music.prev({
         guildId,
         voiceChannelId,
@@ -50,7 +48,13 @@ export const prevCommand: SlashCommand = {
 
       if (scope) {
         if (hasCard) {
-          await scope.sync(`Previous by ${interaction.user.tag}`);
+          await scope.sync({
+            actionNote: `Previous by ${interaction.user.tag}`,
+            positionMsOverride: 0,
+            floatIfBuried: true,
+            forceFloat: true,
+            channelId: interaction.channelId,
+          });
         } else {
           await scope.register(toCardMessageHandle(replyMsg), result.track);
         }

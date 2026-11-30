@@ -8,12 +8,17 @@ import {
   buildHistoryEmbed,
   buildHistorySelectRow,
   buildInfoEmbed,
+  buildJumpEmbed,
   buildLoopEmbed,
+  buildMoveEmbed,
+  buildNowPlayingEmbed,
   buildPauseEmbed,
   buildPlayerControlsRow,
   buildPlayResultEmbed,
   buildPrevEmbed,
-  buildQueueEmbed,
+  buildQueuePage,
+  buildQueuePaginationRow,
+  buildRemoveEmbed,
   buildRestartEmbed,
   buildSearchResultsEmbed,
   buildSearchSelectRow,
@@ -23,8 +28,10 @@ import {
   formatDuration,
 } from "./embeds.js";
 import {
+  buildPlayerCardRenderKey,
   replyWithPlayerCardSync,
   toCardMessageHandle,
+  type PlayerCardCommandScope,
   type PlayerCardManager,
 } from "./playerCardManager.js";
 
@@ -89,12 +96,7 @@ export async function handlePrefixMessage(
     switch (parsed.command) {
       case "play":
       case "p": {
-        const runPlay = async (
-          scope?: {
-            register: (handle: ReturnType<typeof toCardMessageHandle>, track: any) => Promise<void>;
-            sync: () => Promise<void>;
-          },
-        ) => {
+        const runPlay = async (scope?: PlayerCardCommandScope) => {
           const result = await music.play({
             guildId,
             voiceChannelId,
@@ -116,7 +118,11 @@ export async function handlePrefixMessage(
             if (result.startedPlayback) {
               await scope.register(toCardMessageHandle(replyMsg), result.track);
             } else {
-              await scope.sync();
+              await scope.sync({
+                floatIfBuried: true,
+                forceFloat: true,
+                channelId: message.channelId,
+              });
             }
           }
         };
@@ -125,6 +131,90 @@ export async function handlePrefixMessage(
           await cards.runCommand(guildId, (scope) => runPlay(scope));
         } else {
           await runPlay();
+        }
+        break;
+      }
+
+      case "playnext":
+      case "pn": {
+        const runPlayNext = async (scope?: PlayerCardCommandScope) => {
+          const result = await music.playNext({
+            guildId,
+            voiceChannelId,
+            textChannelId: message.channelId,
+            query: parsed.args,
+            requester: {
+              id: message.author.id,
+              tag: message.author.tag,
+            },
+          });
+          const queue = music.getQueue(guildId);
+          const replyMsg = await sendReply(message, {
+            embeds: [buildPlayResultEmbed(result)],
+            components: result.startedPlayback
+              ? [buildPlayerControlsRow(false, queue.loopMode)]
+              : [],
+          });
+          if (scope) {
+            if (result.startedPlayback) {
+              await scope.register(toCardMessageHandle(replyMsg), result.track);
+            } else {
+              await scope.sync({
+                floatIfBuried: true,
+                forceFloat: true,
+                channelId: message.channelId,
+              });
+            }
+          }
+        };
+
+        if (cards) {
+          await cards.runCommand(guildId, (scope) => runPlayNext(scope));
+        } else {
+          await runPlayNext();
+        }
+        break;
+      }
+
+      case "nowplaying":
+      case "np": {
+        const queue = music.getQueue(guildId);
+        if (!queue.current) {
+          await sendReply(message, {
+            embeds: [buildInfoEmbed("Nothing is currently playing. Use `!play` to start listening.")],
+          });
+          break;
+        }
+
+        const currentTrack = queue.current;
+        const positionMs = queue.positionMs ?? 0;
+        const renderKey = buildPlayerCardRenderKey(
+          currentTrack,
+          queue.paused,
+          queue.loopMode,
+          queue.upcoming.length,
+          undefined,
+          positionMs,
+        );
+        const runNowPlaying = async (scope?: PlayerCardCommandScope) => {
+          const replyMsg = await sendReply(message, {
+            embeds: [
+              buildNowPlayingEmbed(currentTrack, {
+                paused: queue.paused,
+                loopMode: queue.loopMode,
+                upcomingCount: queue.upcoming.length,
+                positionMs,
+              }),
+            ],
+            components: [buildPlayerControlsRow(queue.paused, queue.loopMode)],
+          });
+          await scope?.register(toCardMessageHandle(replyMsg), currentTrack, renderKey);
+        };
+
+        if (cards) {
+          await cards.runCommand(guildId, (scope) => runNowPlaying(scope));
+        } else {
+          await runNowPlaying();
         }
         break;
       }
@@ -160,6 +250,9 @@ export async function handlePrefixMessage(
           paused: true,
           loopMode: queue.loopMode,
           actionNote: `Paused by ${message.author.tag}`,
+          channelId: message.channelId,
+          floatIfBuried: true,
+          forceFloat: true,
           sendReply: (components) =>
             sendReply(message, {
               embeds: [buildPauseEmbed(result)],
@@ -183,6 +276,9 @@ export async function handlePrefixMessage(
           paused: false,
           loopMode: queue.loopMode,
           actionNote: `Resumed by ${message.author.tag}`,
+          channelId: message.channelId,
+          floatIfBuried: true,
+          forceFloat: true,
           sendReply: (components) =>
             sendReply(message, {
               embeds: [buildPauseEmbed(result)],
@@ -195,14 +291,7 @@ export async function handlePrefixMessage(
       case "skip":
       case "s":
       case "next": {
-        const runSkip = async (
-          scope?: {
-            hasActiveCard: () => boolean;
-            register: (handle: ReturnType<typeof toCardMessageHandle>, track: any) => Promise<void>;
-            sync: (actionNote?: string | null) => Promise<void>;
-            finalize: (title: string, description: string, lastTrack?: any) => Promise<void>;
-          },
-        ) => {
+        const runSkip = async (scope?: PlayerCardCommandScope) => {
           const result = await music.skip({
             guildId,
             voiceChannelId,
@@ -216,7 +305,13 @@ export async function handlePrefixMessage(
             });
             if (scope) {
               if (hasCard) {
-                await scope.sync(`Skipped by ${message.author.tag}`);
+                await scope.sync({
+                  actionNote: `Skipped by ${message.author.tag}`,
+                  positionMsOverride: 0,
+                  floatIfBuried: true,
+                  forceFloat: true,
+                  channelId: message.channelId,
+                });
               } else {
                 await scope.register(toCardMessageHandle(replyMsg), result.nextTrack);
               }
@@ -242,13 +337,7 @@ export async function handlePrefixMessage(
       case "previous":
       case "back":
       case "b": {
-        const runPrev = async (
-          scope?: {
-            hasActiveCard: () => boolean;
-            register: (handle: ReturnType<typeof toCardMessageHandle>, track: any) => Promise<void>;
-            sync: (actionNote?: string | null) => Promise<void>;
-          },
-        ) => {
+        const runPrev = async (scope?: PlayerCardCommandScope) => {
           const result = await music.prev({
             guildId,
             voiceChannelId,
@@ -261,7 +350,13 @@ export async function handlePrefixMessage(
           });
           if (scope) {
             if (hasCard) {
-              await scope.sync(`Previous by ${message.author.tag}`);
+              await scope.sync({
+                actionNote: `Previous by ${message.author.tag}`,
+                positionMsOverride: 0,
+                floatIfBuried: true,
+                forceFloat: true,
+                channelId: message.channelId,
+              });
             } else {
               await scope.register(toCardMessageHandle(replyMsg), result.track);
             }
@@ -292,6 +387,10 @@ export async function handlePrefixMessage(
           paused: false,
           loopMode: queue.loopMode,
           actionNote,
+          positionMsOverride: 0,
+          channelId: message.channelId,
+          floatIfBuried: true,
+          forceFloat: true,
           sendReply: (components) =>
             sendReply(message, {
               embeds: [buildRestartEmbed(result)],
@@ -315,6 +414,10 @@ export async function handlePrefixMessage(
           paused: queue.paused,
           loopMode: queue.loopMode,
           actionNote: `Seeked to ${formatDuration(result.positionMs)} by ${message.author.tag}`,
+          positionMsOverride: result.positionMs,
+          channelId: message.channelId,
+          floatIfBuried: true,
+          forceFloat: true,
           sendReply: (components) =>
             sendReply(message, {
               embeds: [buildSeekEmbed(result)],
@@ -343,6 +446,9 @@ export async function handlePrefixMessage(
           paused: queue.paused,
           loopMode: result.mode,
           actionNote: `Loop: ${loopLabel} (by ${message.author.tag})`,
+          channelId: message.channelId,
+          floatIfBuried: true,
+          forceFloat: true,
           sendReply: (components) =>
             sendReply(message, {
               embeds: [buildLoopEmbed(result)],
@@ -366,6 +472,9 @@ export async function handlePrefixMessage(
           paused: queue.paused,
           loopMode: queue.loopMode,
           actionNote: `Shuffled by ${message.author.tag}`,
+          channelId: message.channelId,
+          floatIfBuried: true,
+          forceFloat: true,
           sendReply: (components) =>
             sendReply(message, {
               embeds: [buildShuffleEmbed(result)],
@@ -416,8 +525,94 @@ export async function handlePrefixMessage(
 
       case "queue":
       case "q": {
+        const requestedPage = parsed.args ? Number.parseInt(parsed.args, 10) || 1 : 1;
         const snapshot = music.getQueue(guildId);
-        await sendReply(message, { embeds: [buildQueueEmbed(snapshot)] });
+        const { embed, page, totalPages } = buildQueuePage(snapshot, requestedPage);
+        const row = buildQueuePaginationRow(page, totalPages);
+        await sendReply(message, {
+          embeds: [embed],
+          components: row ? [row] : [],
+        });
+        break;
+      }
+
+      case "remove":
+      case "rm": {
+        const position = parsePositiveIntArg(parsed.args, "remove <position>");
+        const result = await music.remove({
+          guildId,
+          voiceChannelId,
+          position,
+        });
+        await sendReply(message, { embeds: [buildRemoveEmbed(result)] });
+        await cards?.syncActiveCard(guildId, {
+          actionNote: `Removed #${position} by ${message.author.tag}`,
+          floatIfBuried: true,
+          forceFloat: true,
+          channelId: message.channelId,
+        });
+        break;
+      }
+
+      case "move":
+      case "mv": {
+        const parts = parsed.args.trim().split(/\s+/);
+        if (parts.length !== 2) {
+          throw new MusicError("INVALID_QUERY", "Usage: `move <from> <to>` (e.g. `!move 5 1`).");
+        }
+        const from = parsePositiveIntArg(parts[0]!, "move <from> <to>");
+        const to = parsePositiveIntArg(parts[1]!, "move <from> <to>");
+        const result = await music.move({
+          guildId,
+          voiceChannelId,
+          from,
+          to,
+        });
+        await sendReply(message, { embeds: [buildMoveEmbed(result)] });
+        await cards?.syncActiveCard(guildId, {
+          actionNote: `Moved #${from} -> #${to} by ${message.author.tag}`,
+          floatIfBuried: true,
+          forceFloat: true,
+          channelId: message.channelId,
+        });
+        break;
+      }
+
+      case "jump":
+      case "skipto": {
+        const position = parsePositiveIntArg(parsed.args, "jump <position>");
+        const runJump = async (scope?: PlayerCardCommandScope) => {
+          const result = await music.jump({
+            guildId,
+            voiceChannelId,
+            position,
+          });
+          const queue = music.getQueue(guildId);
+          const hasCard = scope?.hasActiveCard() ?? false;
+          const replyMsg = await sendReply(message, {
+            embeds: [buildJumpEmbed(result)],
+            components: hasCard ? [] : [buildPlayerControlsRow(false, queue.loopMode)],
+          });
+          if (scope) {
+            if (hasCard) {
+              await scope.sync({
+                actionNote: `Jumped to #${result.position} by ${message.author.tag}`,
+                positionMsOverride: 0,
+                floatIfBuried: true,
+                forceFloat: true,
+                channelId: message.channelId,
+              });
+            } else {
+              await scope.register(toCardMessageHandle(replyMsg), result.targetTrack);
+            }
+          }
+        };
+
+        if (cards) {
+          await cards.runCommand(guildId, (scope) => runJump(scope));
+        } else {
+          await runJump();
+        }
         break;
       }
 
@@ -490,4 +685,16 @@ function parsePrefixLoopArg(raw: string): LoopMode | undefined {
     "INVALID_QUERY",
     `Unknown loop mode "${raw.trim()}". Use \`single\`, \`playlist\`, or \`off\`.`,
   );
+}
+
+function parsePositiveIntArg(raw: string, usage: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new MusicError("INVALID_POSITION", `Provide a valid queue position. Usage: \`${usage}\`.`);
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new MusicError("INVALID_POSITION", `Position must be 1 or greater. Usage: \`${usage}\`.`);
+  }
+  return value;
 }

@@ -5,7 +5,7 @@ import {
 } from "discord.js";
 import type { MusicService } from "../../music/musicService.js";
 import { buildRestartEmbed } from "../embeds.js";
-import { replyWithPlayerCardSync, type PlayerCardManager } from "../playerCardManager.js";
+import type { PlayerCardManager } from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
 export const restartCommand: SlashCommand = {
@@ -27,29 +27,25 @@ export const restartCommand: SlashCommand = {
     const member = interaction.member as GuildMember | null;
     const voiceChannelId = member?.voice?.channelId ?? null;
 
-    await interaction.deferReply();
+    await interaction.deferReply({ ephemeral: true });
 
     const result = await music.restart({
       guildId,
       voiceChannelId,
     });
 
-    const queue = music.getQueue(guildId);
+    await interaction.editReply({
+      embeds: [buildRestartEmbed(result)],
+    });
+
     const actionNote = result.resumed
       ? `Restarted & resumed by ${interaction.user.tag}`
       : `Restarted from 0:00 by ${interaction.user.tag}`;
-    await replyWithPlayerCardSync({
-      cards,
-      guildId,
-      track: result.track,
-      paused: false,
-      loopMode: queue.loopMode,
+    await cards?.syncActiveCard(guildId, {
       actionNote,
-      sendReply: (components) =>
-        interaction.editReply({
-          embeds: [buildRestartEmbed(result)],
-          components,
-        }),
+      positionMsOverride: 0,
+      channelId: interaction.channelId,
+      ensureIfMissing: true,
     });
   },
 };

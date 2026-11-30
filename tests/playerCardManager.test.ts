@@ -49,10 +49,13 @@ function createMockHarness(initialQueue?: Partial<QueueSnapshot>) {
 
   const sentMessages: Array<{ id: string; channelId: string; payload: CardMessagePayload }> = [];
   const edits: RecordedEdit[] = [];
+  const deletedIds: string[] = [];
+  const lastMessageIdByChannel = new Map<string, string | null>();
   let failEditForId: string | null = null;
+  let failDeleteForId: string | null = null;
   let seq = 0;
 
-  const makeHandle = (id: string, channelId = "tc-1"): CardMessageHandle => ({
+  const makeHandle = (id: string, channelId = "tc-1", withDelete = true): CardMessageHandle => ({
     id,
     channelId,
     edit: async (payload: CardMessagePayload) => {
@@ -60,15 +63,27 @@ function createMockHarness(initialQueue?: Partial<QueueSnapshot>) {
         throw new Error("Unknown Message");
       }
       edits.push({ id, payload });
-      return makeHandle(id, channelId);
+      return makeHandle(id, channelId, withDelete);
     },
+    ...(withDelete
+      ? {
+          delete: async () => {
+            if (failDeleteForId === id) {
+              throw new Error("Missing Permissions");
+            }
+            deletedIds.push(id);
+          },
+        }
+      : {}),
   });
 
   const manager = new PlayerCardManager({
     getChannel: async (channelId) => ({
+      lastMessageId: lastMessageIdByChannel.get(channelId) ?? null,
       send: async (payload) => {
         const id = `sent-${++seq}`;
         sentMessages.push({ id, channelId, payload });
+        lastMessageIdByChannel.set(channelId, id);
         return makeHandle(id, channelId);
       },
     }),
@@ -84,10 +99,15 @@ function createMockHarness(initialQueue?: Partial<QueueSnapshot>) {
     queue,
     sentMessages,
     edits,
+    deletedIds,
+    lastMessageIdByChannel,
     makeHandle,
     manager,
     setFailEditForId(id: string | null) {
       failEditForId = id;
+    },
+    setFailDeleteForId(id: string | null) {
+      failDeleteForId = id;
     },
   };
 }
@@ -156,21 +176,91 @@ test("PlayerCardManager deduplicates concurrent onTrackStart during /play and up
   assert.equal(embed3?.fields?.some((f) => f.name === "Up Next"), false);
 });
 
-test("PlayerCardManager strips buttons from previous card when registering a newer card", async () => {
-  const { edits, makeHandle, manager } = createMockHarness();
+test("PlayerCardManager strips buttons on fallback when delete fails and deletes old card when retiring", async () => {
+  const { edits, deletedIds, makeHandle, manager, setFailDeleteForId } = createMockHarness();
   const track1 = makeTrack("t1");
   const track2 = makeTrack("t2");
+  const track3 = makeTrack("t3");
 
   await manager.runCommand("g1", async (scope) => {
     await scope.register(makeHandle("msg-old"), track1);
   });
   await manager.runCommand("g1", async (scope) => {
-    await scope.register(makeHandle("msg-new"), track2);
+    await scope.register(makeHandle("msg-mid"), track2);
+  });
+  assert.deepEqual(deletedIds, ["msg-old"]);
+  assert.equal(edits.length, 0);
+
+  // When delete throws, fall back to stripping buttons from the previous card
+  setFailDeleteForId("msg-mid");
+  await manager.runCommand("g1", async (scope) => {
+    await scope.register(makeHandle("msg-new"), track3);
+  });
+  assert.equal(edits.length, 1);
+  assert.equal(edits[0]!.id, "msg-mid");
+  assert.deepEqual(edits[0]!.payload.components, []);
+});
+
+test("PlayerCardManager floats card to bottom when buried or switching channels, and edits in place when already last", async () => {
+  const {
+    queue,
+    sentMessages,
+    edits,
+    deletedIds,
+    lastMessageIdByChannel,
+    makeHandle,
+    manager,
+  } = createMockHarness();
+  const track1 = makeTrack("t1", "Song One");
+  const track2 = makeTrack("t2", "Song Two");
+  const track3 = makeTrack("t3", "Song Three");
+
+  queue.current = track1;
+  queue.playing = true;
+  await manager.runCommand("g1", async (scope) => {
+    await scope.register(makeHandle("msg-1", "tc-1"), track1);
   });
 
+  // 1. Card is already lastMessageId -> auto-advance edits in place without deleting/reposting
+  lastMessageIdByChannel.set("tc-1", "msg-1");
+  queue.current = track2;
+  await manager.onTrackStart("g1", track2, "tc-1");
   assert.equal(edits.length, 1);
-  assert.equal(edits[0]!.id, "msg-old");
-  assert.deepEqual(edits[0]!.payload.components, []);
+  assert.equal(sentMessages.length, 0);
+  assert.equal(deletedIds.length, 0);
+
+  // 2. Chat messages bury msg-1 -> auto-advance deletes msg-1 and posts fresh card at bottom
+  lastMessageIdByChannel.set("tc-1", "other-user-chat-msg");
+  queue.current = track3;
+  await manager.onTrackStart("g1", track3, "tc-1");
+  assert.equal(deletedIds.includes("msg-1"), true);
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0]!.id, "sent-1");
+  assert.equal(sentMessages[0]!.channelId, "tc-1");
+
+  // 3. Command invoked from another text channel tc-2 -> moves card to tc-2 and deletes sent-1
+  await manager.syncActiveCard("g1", {
+    actionNote: "Paused by Alice#0001",
+    channelId: "tc-2",
+    floatIfBuried: true,
+  });
+  assert.equal(deletedIds.includes("sent-1"), true);
+  assert.equal(sentMessages.length, 2);
+  assert.equal(sentMessages[1]!.channelId, "tc-2");
+
+  // 4. ensureIfMissing creates a fresh public card when none is currently tracked
+  queue.current = null;
+  await manager.onQueueEnd("g1");
+  assert.equal(manager.hasActiveCard("g1"), false);
+  queue.current = track1;
+  await manager.syncActiveCard("g1", {
+    actionNote: "Seeked to 1:00 by Alice#0001",
+    positionMsOverride: 60_000,
+    channelId: "tc-2",
+    ensureIfMissing: true,
+  });
+  assert.equal(sentMessages.length, 3);
+  assert.equal(manager.hasActiveCard("g1"), true);
 });
 
 test("PlayerCardManager falls back to sending a fresh card if the tracked message was deleted", async () => {

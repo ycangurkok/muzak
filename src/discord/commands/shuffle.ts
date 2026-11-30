@@ -5,7 +5,7 @@ import {
 } from "discord.js";
 import type { MusicService } from "../../music/musicService.js";
 import { buildShuffleEmbed } from "../embeds.js";
-import { replyWithPlayerCardSync, type PlayerCardManager } from "../playerCardManager.js";
+import type { PlayerCardManager } from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
 export const shuffleCommand: SlashCommand = {
@@ -27,26 +27,21 @@ export const shuffleCommand: SlashCommand = {
     const member = interaction.member as GuildMember | null;
     const voiceChannelId = member?.voice?.channelId ?? null;
 
-    await interaction.deferReply();
+    await interaction.deferReply({ ephemeral: true });
 
     const result = await music.shuffle({
       guildId,
       voiceChannelId,
     });
 
-    const queue = music.getQueue(guildId);
-    await replyWithPlayerCardSync({
-      cards,
-      guildId,
-      track: queue.current,
-      paused: queue.paused,
-      loopMode: queue.loopMode,
+    await interaction.editReply({
+      embeds: [buildShuffleEmbed(result)],
+    });
+
+    await cards?.syncActiveCard(guildId, {
       actionNote: `Shuffled by ${interaction.user.tag}`,
-      sendReply: (components) =>
-        interaction.editReply({
-          embeds: [buildShuffleEmbed(result)],
-          components,
-        }),
+      channelId: interaction.channelId,
+      ensureIfMissing: true,
     });
   },
 };

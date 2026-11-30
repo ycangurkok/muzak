@@ -123,6 +123,26 @@ function createInMemoryMusicService() {
           if (index === undefined) upcoming.push(...list);
           else upcoming.splice(index, 0, ...list);
         },
+        async removeAt(index) {
+          const [removed] = upcoming.splice(index, 1);
+          return removed ?? null;
+        },
+        async move(fromIndex, toIndex) {
+          const [moved] = upcoming.splice(fromIndex, 1);
+          if (!moved) return null;
+          upcoming.splice(toIndex, 0, moved);
+          return moved;
+        },
+        async jumpTo(index) {
+          if (current) previous.unshift(current);
+          if (index > 0) upcoming.splice(0, index);
+          const next = upcoming.shift() ?? null;
+          current = next;
+          playing = next !== null;
+          paused = false;
+          positionMs = 0;
+          if (next) service.recordTrackStarted(params.guildId, next);
+        },
         async playNext() {
           const next = upcoming.shift() ?? null;
           current = next;
@@ -792,10 +812,16 @@ test("Single Live Player Card: /play registers card, queuing & slash commands sy
       logger: silentLogger,
     });
 
-    const replies: Array<{ commandName?: string; components: unknown[]; embeds: Array<{ toJSON(): Record<string, unknown> }> }> = [];
+    const replies: Array<{
+      commandName?: string;
+      ephemeral?: boolean;
+      components: unknown[];
+      embeds: Array<{ toJSON(): Record<string, unknown> }>;
+    }> = [];
 
     const makeSlash = (commandName: string, query?: string): Interaction => {
       let deferred = false;
+      let deferredEphemeral = false;
       return {
         guildId: "g1",
         channelId: "tc1",
@@ -813,12 +839,27 @@ test("Single Live Player Card: /play registers card, queuing & slash commands sy
         isButton: () => false,
         isStringSelectMenu: () => false,
         isRepliable: () => true,
-        deferReply: async () => { deferred = true; },
-        reply: async () => {},
+        deferReply: async (opts?: { ephemeral?: boolean }) => {
+          deferred = true;
+          deferredEphemeral = Boolean(opts?.ephemeral);
+        },
+        reply: async (payload: {
+          ephemeral?: boolean;
+          embeds?: Array<{ toJSON(): Record<string, unknown> }>;
+          components?: unknown[];
+        }) => {
+          replies.push({
+            commandName,
+            ephemeral: Boolean(payload.ephemeral),
+            embeds: payload.embeds ?? [],
+            components: payload.components ?? [],
+          });
+        },
         editReply: async (payload: { embeds: Array<{ toJSON(): Record<string, unknown> }>; components?: unknown[] }) => {
           const id = `msg-${++msgSeq}`;
           replies.push({
             commandName,
+            ephemeral: deferredEphemeral,
             embeds: payload.embeds,
             components: payload.components ?? [],
           });
@@ -831,28 +872,40 @@ test("Single Live Player Card: /play registers card, queuing & slash commands sy
     // 1. First /play registers msg-1 with control buttons
     await handleInteraction(makeSlash("play", "https://youtu.be/song1"), service, silentLogger, cards);
     assert.equal(cards.hasActiveCard("g1"), true);
+    assert.equal(replies[0]?.ephemeral, false);
     assert.equal(replies[0]?.components.length, 1);
 
     // 2. Second /play queues song2 -> reply has no buttons, msg-1 is edited to show Up Next: 1 track
     await handleInteraction(makeSlash("play", "https://youtu.be/song2"), service, silentLogger, cards);
+    assert.equal(replies[1]?.ephemeral, false);
     assert.equal(replies[1]?.components.length, 0);
     assert.equal(cardEdits.length, 1);
     assert.equal(cardEdits[0]?.id, "msg-1");
     const fields1 = (cardEdits[0]?.payload.embeds?.[0]?.toJSON().fields as Array<{ name: string; value: string }>) ?? [];
     assert.ok(fields1.some((f) => f.name === "Up Next" && f.value === "1 track"));
 
-    // 3. /pause syncs msg-1 in place without adding duplicate buttons to /pause reply
+    // 3. /pause replies EPHEMERALLY and syncs msg-1 in place without adding duplicate buttons
     await handleInteraction(makeSlash("pause"), service, silentLogger, cards);
+    assert.equal(replies[2]?.ephemeral, true);
     assert.equal(replies[2]?.components.length, 0);
     assert.equal(cardEdits.length, 2);
     assert.equal(cardEdits[1]?.payload.embeds?.[0]?.toJSON().title, "Paused");
 
-    // 4. /loop playlist syncs msg-1 in place without adding duplicate buttons to /loop reply
+    // 4. /loop playlist replies EPHEMERALLY and syncs msg-1 in place
     await handleInteraction(makeSlash("loop", "playlist"), service, silentLogger, cards);
+    assert.equal(replies[3]?.ephemeral, true);
     assert.equal(replies[3]?.components.length, 0);
     assert.equal(cardEdits.length, 3);
     const fields3 = (cardEdits[2]?.payload.embeds?.[0]?.toJSON().fields as Array<{ name: string; value: string }>) ?? [];
     assert.ok(fields3.some((f) => f.name === "Loop" && f.value.includes("Playlist")));
+
+    // 4b. /nowplaying posts a public card with progress bar + controls and retires the previous card
+    await handleInteraction(makeSlash("nowplaying"), service, silentLogger, cards);
+    const npReply = replies.at(-1)!;
+    assert.equal(npReply.commandName, "nowplaying");
+    assert.equal(npReply.ephemeral, false);
+    assert.equal(npReply.components.length, 1);
+    assert.ok(String(npReply.embeds[0]?.toJSON().description).includes("0:00"));
 
     // 5. Skipping song1 -> song2 updates card in place; skipping song2 (last) renders Playback Finished
     const makeBtn = (customId: string): Interaction =>
@@ -899,6 +952,176 @@ test("Single Live Player Card: /play registers card, queuing & slash commands sy
     assert.equal(cards.hasActiveCard("g1"), false);
     assert.equal(cardEdits.at(-1)?.payload.embeds?.[0]?.toJSON().title, "Queue Cleared");
     assert.deepEqual(cardEdits.at(-1)?.payload.components, []);
+  } finally {
+    db.close();
+  }
+});
+
+test("/queue pagination buttons, /playnext float-to-bottom, and ephemeral /move, /remove work end-to-end", async () => {
+  const { db, service } = createInMemoryMusicService();
+  try {
+    const channelSends: Array<{ id: string; channelId: string }> = [];
+    const deletedIds: string[] = [];
+    let sendSeq = 0;
+
+    const cards = new PlayerCardManager({
+      getChannel: async (channelId) => ({
+        lastMessageId: "some-newer-msg",
+        send: async () => {
+          const id = `floated-${++sendSeq}`;
+          channelSends.push({ id, channelId });
+          return {
+            id,
+            channelId,
+            edit: async () => ({}),
+            delete: async () => {
+              deletedIds.push(id);
+            },
+          };
+        },
+      }),
+      getQueue: (guildId) => service.getQueue(guildId),
+      logger: silentLogger,
+    });
+
+    const interactions: Array<{
+      commandName?: string;
+      ephemeral?: boolean;
+      embeds: Array<{ toJSON(): Record<string, unknown> }>;
+      components: Array<{ toJSON(): { components: Array<{ custom_id?: string; disabled?: boolean }> } }>;
+    }> = [];
+    let deferUpdateCalled = 0;
+
+    const makeSlash = (
+      commandName: string,
+      opts: { query?: string; ints?: Record<string, number> } = {},
+    ): Interaction => {
+      let deferred = false;
+      let deferredEphemeral = false;
+      return {
+        guildId: "g1",
+        channelId: "tc1",
+        commandName,
+        user: { id: "u1", tag: "Alice#0001" },
+        member: { voice: { channelId: "vc-1" } },
+        options: {
+          getString: (_name: string) => opts.query ?? null,
+          getUser: () => null,
+          getInteger: (name: string) => opts.ints?.[name] ?? null,
+        },
+        get deferred() { return deferred; },
+        replied: false,
+        isChatInputCommand: () => true,
+        isButton: () => false,
+        isStringSelectMenu: () => false,
+        isRepliable: () => true,
+        deferReply: async (replyOpts?: { ephemeral?: boolean }) => {
+          deferred = true;
+          deferredEphemeral = Boolean(replyOpts?.ephemeral);
+        },
+        reply: async (payload: {
+          ephemeral?: boolean;
+          embeds: Array<{ toJSON(): Record<string, unknown> }>;
+          components?: Array<{ toJSON(): { components: Array<{ custom_id?: string; disabled?: boolean }> } }>;
+        }) => {
+          interactions.push({
+            commandName,
+            ephemeral: Boolean(payload.ephemeral),
+            embeds: payload.embeds,
+            components: payload.components ?? [],
+          });
+        },
+        editReply: async (payload: {
+          embeds: Array<{ toJSON(): Record<string, unknown> }>;
+          components?: Array<{ toJSON(): { components: Array<{ custom_id?: string; disabled?: boolean }> } }>;
+        }) => {
+          const id = `msg-${interactions.length + 1}`;
+          interactions.push({
+            commandName,
+            ephemeral: deferredEphemeral,
+            embeds: payload.embeds,
+            components: payload.components ?? [],
+          });
+          return {
+            id,
+            channelId: "tc1",
+            edit: async () => ({}),
+            delete: async () => {
+              deletedIds.push(id);
+            },
+          };
+        },
+        followUp: async () => {},
+      } as unknown as Interaction;
+    };
+
+    // Start 1st track + queue 11 more tracks -> 11 upcoming = 2 queue pages
+    await handleInteraction(makeSlash("play", { query: "https://youtu.be/cur" }), service, silentLogger, cards);
+    for (let i = 1; i <= 11; i++) {
+      await handleInteraction(makeSlash("play", { query: `https://youtu.be/q${i}` }), service, silentLogger, cards);
+    }
+
+    // /queue opens page 1 with Prev disabled and Next active (page 2)
+    await handleInteraction(makeSlash("queue"), service, silentLogger, cards);
+    const q1 = interactions.at(-1)!;
+    assert.ok(String(q1.embeds[0]?.toJSON().description).includes("`10.`"));
+    assert.equal(q1.components[0]?.toJSON().components[0]?.disabled, true);
+    assert.equal(q1.components[0]?.toJSON().components[2]?.custom_id, `${BUTTON_IDS.queuePagePrefix}2`);
+    assert.equal(q1.components[0]?.toJSON().components[2]?.disabled, false);
+
+    // Clicking Next button edits queue message in place via deferUpdate to page 2
+    await handleInteraction(
+      {
+        guildId: "g1",
+        channelId: "tc1",
+        customId: `${BUTTON_IDS.queuePagePrefix}2`,
+        user: { id: "u1", tag: "Alice#0001" },
+        member: { voice: null },
+        deferred: false,
+        replied: false,
+        isChatInputCommand: () => false,
+        isButton: () => true,
+        isStringSelectMenu: () => false,
+        isRepliable: () => true,
+        deferUpdate: async () => { deferUpdateCalled++; },
+        editReply: async (payload: {
+          embeds: Array<{ toJSON(): Record<string, unknown> }>;
+          components?: Array<{ toJSON(): { components: Array<{ custom_id?: string; disabled?: boolean }> } }>;
+        }) => {
+          interactions.push({
+            embeds: payload.embeds,
+            components: payload.components ?? [],
+          });
+        },
+      } as unknown as Interaction,
+      service,
+      silentLogger,
+      cards,
+    );
+    assert.equal(deferUpdateCalled, 1);
+    const q2 = interactions.at(-1)!;
+    assert.ok(String(q2.embeds[0]?.toJSON().description).includes("`11.`"));
+    assert.equal(q2.components[0]?.toJSON().components[0]?.disabled, false);
+    assert.equal(q2.components[0]?.toJSON().components[2]?.disabled, true);
+
+    // /playnext floats card; ephemeral /move and /remove keep chat clean; public /jump floats card
+    const sendsBeforePlaynext = channelSends.length;
+    await handleInteraction(makeSlash("playnext", { query: "https://youtu.be/vip" }), service, silentLogger, cards);
+    assert.equal(service.getQueue("g1").upcoming[0]?.identifier, "vip");
+    assert.equal(channelSends.length, sendsBeforePlaynext + 1);
+    assert.ok(deletedIds.length >= 1);
+
+    await handleInteraction(makeSlash("move", { ints: { from: 3, to: 1 } }), service, silentLogger, cards);
+    assert.equal(service.getQueue("g1").upcoming[0]?.identifier, "q2");
+    assert.equal(interactions.at(-1)?.ephemeral, true);
+
+    await handleInteraction(makeSlash("remove", { ints: { position: 2 } }), service, silentLogger, cards);
+    assert.equal(service.getQueue("g1").upcoming[1]?.identifier, "q1");
+    assert.equal(interactions.at(-1)?.ephemeral, true);
+
+    await handleInteraction(makeSlash("jump", { ints: { position: 2 } }), service, silentLogger, cards);
+    assert.equal(service.getQueue("g1").current?.identifier, "q1");
+    assert.equal(interactions.at(-1)?.ephemeral, false);
   } finally {
     db.close();
   }

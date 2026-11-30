@@ -17,6 +17,8 @@ import {
   buildNowPlayingEmbed,
   buildPlayerControlsRow,
   buildPlayResultEmbed,
+  buildQueuePage,
+  buildQueuePaginationRow,
 } from "./embeds.js";
 import {
   buildPlayerCardRenderKey,
@@ -60,6 +62,21 @@ async function handleButtonInteraction(
   if (!interaction.guildId) return;
   const guildId = interaction.guildId;
 
+  if (interaction.customId.startsWith(BUTTON_IDS.queuePagePrefix)) {
+    const rawPage = interaction.customId.slice(BUTTON_IDS.queuePagePrefix.length);
+    const targetPage = Number.parseInt(rawPage, 10) || 1;
+    await interaction.deferUpdate();
+    onDeferredUpdate();
+    const snapshot = music.getQueue(guildId);
+    const { embed, page, totalPages } = buildQueuePage(snapshot, targetPage);
+    const row = buildQueuePaginationRow(page, totalPages);
+    await interaction.editReply({
+      embeds: [embed],
+      components: row ? [row] : [],
+    });
+    return;
+  }
+
   const member = interaction.member as GuildMember | null;
   const voiceChannelId = member?.voice?.channelId ?? null;
 
@@ -74,12 +91,14 @@ async function handleButtonInteraction(
       const queue = music.getQueue(guildId);
       if (result.nextTrack) {
         const actionNote = `Skipped by ${interaction.user.tag}`;
+        const positionMs = 0;
         const renderKey = buildPlayerCardRenderKey(
           result.nextTrack,
           false,
           queue.loopMode,
           queue.upcoming.length,
           actionNote,
+          positionMs,
         );
         const msg = await interaction.editReply({
           embeds: [
@@ -87,6 +106,7 @@ async function handleButtonInteraction(
               paused: false,
               loopMode: queue.loopMode,
               upcomingCount: queue.upcoming.length,
+              positionMs,
               actionNote,
             }),
           ],
@@ -120,12 +140,14 @@ async function handleButtonInteraction(
       const actionNote = result.fromDatabaseHistory
         ? `Previous (history) by ${interaction.user.tag}`
         : `Previous by ${interaction.user.tag}`;
+      const positionMs = 0;
       const renderKey = buildPlayerCardRenderKey(
         result.track,
         false,
         queue.loopMode,
         queue.upcoming.length,
         actionNote,
+        positionMs,
       );
       const msg = await interaction.editReply({
         embeds: [
@@ -133,6 +155,7 @@ async function handleButtonInteraction(
             paused: false,
             loopMode: queue.loopMode,
             upcomingCount: queue.upcoming.length,
+            positionMs,
             actionNote,
           }),
         ],
@@ -151,12 +174,14 @@ async function handleButtonInteraction(
       });
       const queue = music.getQueue(guildId);
       const actionNote = `${result.paused ? "Paused" : "Resumed"} by ${interaction.user.tag}`;
+      const positionMs = queue.positionMs ?? 0;
       const renderKey = buildPlayerCardRenderKey(
         result.track,
         result.paused,
         queue.loopMode,
         queue.upcoming.length,
         actionNote,
+        positionMs,
       );
       const msg = await interaction.editReply({
         embeds: [
@@ -164,6 +189,7 @@ async function handleButtonInteraction(
             paused: result.paused,
             loopMode: queue.loopMode,
             upcomingCount: queue.upcoming.length,
+            positionMs,
             actionNote,
           }),
         ],
@@ -184,12 +210,14 @@ async function handleButtonInteraction(
       const actionNote = result.resumed
         ? `Restarted & resumed by ${interaction.user.tag}`
         : `Restarted from 0:00 by ${interaction.user.tag}`;
+      const positionMs = 0;
       const renderKey = buildPlayerCardRenderKey(
         result.track,
         false,
         queue.loopMode,
         queue.upcoming.length,
         actionNote,
+        positionMs,
       );
       const msg = await interaction.editReply({
         embeds: [
@@ -197,6 +225,7 @@ async function handleButtonInteraction(
             paused: false,
             loopMode: queue.loopMode,
             upcomingCount: queue.upcoming.length,
+            positionMs,
             actionNote,
           }),
         ],
@@ -218,11 +247,13 @@ async function handleButtonInteraction(
       const loopLabel =
         result.mode === "single" ? "Single" : result.mode === "playlist" ? "Playlist" : "Off";
       const actionNote = `Loop: ${loopLabel} (by ${interaction.user.tag})`;
+      const positionMs = queue.positionMs ?? 0;
       const embed = currentTrack
         ? buildNowPlayingEmbed(currentTrack, {
             paused: queue.paused,
             loopMode: result.mode,
             upcomingCount: queue.upcoming.length,
+            positionMs,
             actionNote,
           })
         : buildLoopEmbed(result);
@@ -233,6 +264,7 @@ async function handleButtonInteraction(
             result.mode,
             queue.upcoming.length,
             actionNote,
+            positionMs,
           )
         : `nolive|${result.mode}`;
       const msg = await interaction.editReply({
@@ -288,7 +320,11 @@ async function handleSelectMenuInteraction(
       if (result.startedPlayback) {
         await scope?.register(toCardMessageHandle(msg), result.track);
       } else {
-        await scope?.sync();
+        await scope?.sync({
+          floatIfBuried: true,
+          forceFloat: true,
+          channelId: interaction.channelId,
+        });
       }
     });
     return;
@@ -328,7 +364,11 @@ async function handleSelectMenuInteraction(
       if (result.startedPlayback) {
         await scope?.register(toCardMessageHandle(msg), result.track);
       } else {
-        await scope?.sync();
+        await scope?.sync({
+          floatIfBuried: true,
+          forceFloat: true,
+          channelId: interaction.channelId,
+        });
       }
     });
   }

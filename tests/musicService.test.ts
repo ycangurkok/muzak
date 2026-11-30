@@ -126,6 +126,34 @@ class FakeGuildPlayer implements GuildPlayerAdapter {
     }
   }
 
+  async removeAt(index: number): Promise<MusicTrack | null> {
+    const [removed] = this.upcoming.splice(index, 1);
+    return removed ?? null;
+  }
+
+  async move(fromIndex: number, toIndex: number): Promise<MusicTrack | null> {
+    const [moved] = this.upcoming.splice(fromIndex, 1);
+    if (!moved) return null;
+    this.upcoming.splice(toIndex, 0, moved);
+    return moved;
+  }
+
+  async jumpTo(index: number): Promise<void> {
+    if (this.currentTrack) {
+      this.previous.unshift(this.currentTrack);
+    }
+    if (index > 0) {
+      this.upcoming.splice(0, index);
+    }
+    const next = this.upcoming.shift() ?? null;
+    this.currentTrack = next;
+    this.playing = next !== null;
+    this.paused = false;
+    if (next) {
+      this.hooks.onTrackStart?.(this.guildId, next);
+    }
+  }
+
   async playNext(): Promise<void> {
     this.playNextCalls += 1;
     const next = this.upcoming.shift() ?? null;
@@ -1494,6 +1522,94 @@ test("playFromSearch rejects expired search sessions", async () => {
         }),
       (err: unknown) => err instanceof MusicError && err.code === "SEARCH_EXPIRED",
     );
+  } finally {
+    db.close();
+  }
+});
+
+test("queue editing: playNext, remove, move, and jump", async () => {
+  const { db, service } = createHarness();
+  try {
+    const req = { id: "u1", tag: "Alice" };
+    // playNext on idle starts playback immediately
+    const r0 = await service.playNext({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://youtu.be/s0",
+      requester: req,
+    });
+    assert.equal(r0.startedPlayback, true);
+
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://youtu.be/s1",
+      requester: req,
+    });
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://youtu.be/s2",
+      requester: req,
+    });
+    // playNext while busy inserts at queue position #1
+    const rNext = await service.playNext({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://youtu.be/priority",
+      requester: req,
+    });
+    assert.equal(rNext.startedPlayback, false);
+    assert.equal(rNext.queuePosition, 1);
+    assert.deepEqual(
+      service.getQueue("g1").upcoming.map((t) => t.identifier),
+      ["priority", "s1", "s2"],
+    );
+
+    // Move #3 (s2) -> #1
+    const moved = await service.move({ guildId: "g1", voiceChannelId: "vc-1", from: 3, to: 1 });
+    assert.equal(moved.track.identifier, "s2");
+    assert.deepEqual(
+      service.getQueue("g1").upcoming.map((t) => t.identifier),
+      ["s2", "priority", "s1"],
+    );
+
+    // Same-position or out-of-range moves/removes fail cleanly
+    await assert.rejects(
+      () => service.move({ guildId: "g1", voiceChannelId: "vc-1", from: 2, to: 2 }),
+      (err: unknown) => err instanceof MusicError && err.code === "INVALID_POSITION",
+    );
+    await assert.rejects(
+      () => service.remove({ guildId: "g1", voiceChannelId: "vc-1", position: 9 }),
+      (err: unknown) => err instanceof MusicError && err.code === "INVALID_POSITION",
+    );
+
+    // Remove #2 (priority)
+    const removed = await service.remove({ guildId: "g1", voiceChannelId: "vc-1", position: 2 });
+    assert.equal(removed.removedTrack.identifier, "priority");
+    assert.equal(removed.remainingCount, 2);
+    assert.deepEqual(
+      service.getQueue("g1").upcoming.map((t) => t.identifier),
+      ["s2", "s1"],
+    );
+
+    // Add s3 and jump directly to #3 (s3), skipping s0 (current), s2, s1
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://youtu.be/s3",
+      requester: req,
+    });
+    const jumped = await service.jump({ guildId: "g1", voiceChannelId: "vc-1", position: 3 });
+    assert.equal(jumped.targetTrack.identifier, "s3");
+    assert.equal(jumped.skippedCount, 3);
+    assert.equal(service.getQueue("g1").current?.identifier, "s3");
+    assert.equal(service.getQueue("g1").upcoming.length, 0);
   } finally {
     db.close();
   }

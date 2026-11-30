@@ -10,12 +10,17 @@ import type { Logger } from "../../utils/logger.js";
 import type { PlayerCardManager } from "../playerCardManager.js";
 import { clearCommand } from "./clear.js";
 import { historyCommand } from "./history.js";
+import { jumpCommand } from "./jump.js";
 import { leaveCommand } from "./leave.js";
 import { loopCommand } from "./loop.js";
+import { moveCommand } from "./move.js";
+import { nowplayingCommand } from "./nowplaying.js";
 import { pauseCommand } from "./pause.js";
 import { playCommand } from "./play.js";
+import { playnextCommand } from "./playnext.js";
 import { prevCommand } from "./prev.js";
 import { queueCommand } from "./queue.js";
+import { removeCommand } from "./remove.js";
 import { restartCommand } from "./restart.js";
 import { resumeCommand } from "./resume.js";
 import { searchCommand } from "./search.js";
@@ -34,16 +39,21 @@ export interface SlashCommand {
 
 export const ALL_COMMANDS: SlashCommand[] = [
   playCommand,
+  playnextCommand,
   searchCommand,
   pauseCommand,
   resumeCommand,
   skipCommand,
   prevCommand,
+  jumpCommand,
   restartCommand,
   seekCommand,
   loopCommand,
   shuffleCommand,
+  removeCommand,
+  moveCommand,
   clearCommand,
+  nowplayingCommand,
   queueCommand,
   historyCommand,
   leaveCommand,

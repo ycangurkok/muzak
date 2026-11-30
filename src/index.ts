@@ -94,6 +94,7 @@ async function main(): Promise<void> {
         (await client.channels.fetch(channelId).catch(() => null));
       if (ch && "send" in ch && typeof ch.send === "function") {
         return {
+          lastMessageId: "lastMessageId" in ch ? ch.lastMessageId : null,
           send: async (payload) => {
             const msg = await ch.send(payload);
             return toCardMessageHandle(msg)!;

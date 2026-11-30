@@ -6,19 +6,26 @@ import {
   buildClearEmbed,
   buildHistoryEmbed,
   buildHistorySelectRow,
+  buildJumpEmbed,
   buildLoopEmbed,
+  buildMoveEmbed,
   buildPauseEmbed,
   buildPlayerControlsRow,
   buildPlayResultEmbed,
   buildPrevEmbed,
   buildQueueEmbed,
+  buildQueuePage,
+  buildQueuePaginationRow,
+  buildRemoveEmbed,
   buildRestartEmbed,
   buildSearchResultsEmbed,
   buildSearchSelectRow,
   buildSeekEmbed,
   buildShuffleEmbed,
   buildSkipEmbed,
+  BUTTON_IDS,
   formatDuration,
+  formatProgressBar,
 } from "../src/discord/embeds.js";
 import { parsePrefixMessage } from "../src/discord/prefixCommands.js";
 import type { MusicTrack } from "../src/types/music.js";
@@ -42,12 +49,17 @@ test("Slash command registry exposes all commands with valid JSON", () => {
   assert.deepEqual(names, [
     "clear",
     "history",
+    "jump",
     "leave",
     "loop",
+    "move",
+    "nowplaying",
     "pause",
     "play",
+    "playnext",
     "prev",
     "queue",
+    "remove",
     "restart",
     "resume",
     "search",
@@ -82,6 +94,10 @@ test("formatDuration and embed builders produce clean Discord payloads", () => {
   assert.equal(formatDuration(225_000), "3:45");
   assert.equal(formatDuration(3_725_000), "1:02:05");
   assert.equal(formatDuration(0, true), "LIVE");
+  assert.equal(formatProgressBar(0, 180_000), "`0:00` ●───────────── `3:00`");
+  assert.equal(formatProgressBar(90_000, 180_000), "`1:30` ━━━━━━━●────── `3:00`");
+  assert.equal(formatProgressBar(180_000, 180_000), "`3:00` ━━━━━━━━━━━━━● `3:00`");
+  assert.equal(formatProgressBar(0, 0, true), "🔴 LIVE");
 
   const playEmbed = buildPlayResultEmbed({
     mode: "playing",
@@ -118,6 +134,65 @@ test("formatDuration and embed builders produce clean Discord payloads", () => {
   }).toJSON();
   assert.equal(queueEmbed.title, "Queue");
   assert.ok(queueEmbed.footer?.text.includes("Loop: Playlist"));
+  assert.equal(buildQueuePaginationRow(1, 1), null);
+
+  // Queue pagination across 25 tracks (3 pages of 10)
+  const manyTracks = Array.from({ length: 25 }, (_, i) => ({
+    ...sampleTrack,
+    identifier: `q-${i + 1}`,
+    title: `Queue Track ${i + 1}`,
+  }));
+  const page2 = buildQueuePage(
+    {
+      current: sampleTrack,
+      upcoming: manyTracks,
+      previous: [],
+      playing: true,
+      paused: false,
+      loopMode: "off",
+    },
+    2,
+  );
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 3);
+  const page2Desc = page2.embed.toJSON().description ?? "";
+  assert.ok(page2Desc.includes("`11.`"));
+  assert.ok(page2Desc.includes("`20.`"));
+  assert.equal(page2Desc.includes("`21.`"), false);
+  assert.ok(page2.embed.toJSON().footer?.text.includes("Page 2/3"));
+
+  // Out-of-range page clamps cleanly to last page, and pagination row disables boundary buttons
+  const clamped = buildQueuePage(
+    {
+      current: sampleTrack,
+      upcoming: manyTracks,
+      previous: [],
+      playing: true,
+      paused: false,
+      loopMode: "off",
+    },
+    99,
+  );
+  assert.equal(clamped.page, 3);
+  const row3 = buildQueuePaginationRow(3, 3)!.toJSON() as {
+    components: Array<{ custom_id?: string; disabled?: boolean }>;
+  };
+  assert.equal(row3.components[0]?.custom_id, `${BUTTON_IDS.queuePagePrefix}2`);
+  assert.equal(row3.components[0]?.disabled, false);
+  assert.equal(row3.components[2]?.disabled, true);
+
+  assert.equal(
+    buildRemoveEmbed({ removedTrack: sampleTrack, position: 2, remainingCount: 4 }).toJSON().title,
+    "Removed from Queue",
+  );
+  assert.equal(
+    buildMoveEmbed({ track: sampleTrack, from: 4, to: 1 }).toJSON().title,
+    "Moved Track",
+  );
+  assert.equal(
+    buildJumpEmbed({ targetTrack: sampleTrack, skippedCount: 3, position: 3 }).toJSON().title,
+    "Jumped in Queue",
+  );
 
   assert.equal(
     buildLoopEmbed({ mode: "single", previousMode: "off", currentTrack: sampleTrack }).toJSON().title,

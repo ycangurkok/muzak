@@ -5,7 +5,7 @@ import {
 } from "discord.js";
 import type { MusicService } from "../../music/musicService.js";
 import { buildSeekEmbed, formatDuration } from "../embeds.js";
-import { replyWithPlayerCardSync, type PlayerCardManager } from "../playerCardManager.js";
+import type { PlayerCardManager } from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
 export const seekCommand: SlashCommand = {
@@ -34,7 +34,7 @@ export const seekCommand: SlashCommand = {
     const voiceChannelId = member?.voice?.channelId ?? null;
     const timestamp = interaction.options.getString("timestamp", true);
 
-    await interaction.deferReply();
+    await interaction.deferReply({ ephemeral: true });
 
     const result = await music.seek({
       guildId,
@@ -42,19 +42,15 @@ export const seekCommand: SlashCommand = {
       timestamp,
     });
 
-    const queue = music.getQueue(guildId);
-    await replyWithPlayerCardSync({
-      cards,
-      guildId,
-      track: result.track,
-      paused: queue.paused,
-      loopMode: queue.loopMode,
+    await interaction.editReply({
+      embeds: [buildSeekEmbed(result)],
+    });
+
+    await cards?.syncActiveCard(guildId, {
       actionNote: `Seeked to ${formatDuration(result.positionMs)} by ${interaction.user.tag}`,
-      sendReply: (components) =>
-        interaction.editReply({
-          embeds: [buildSeekEmbed(result)],
-          components,
-        }),
+      positionMsOverride: result.positionMs,
+      channelId: interaction.channelId,
+      ensureIfMissing: true,
     });
   },
 };

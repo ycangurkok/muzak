@@ -6,7 +6,7 @@ import {
 import type { MusicService } from "../../music/musicService.js";
 import type { LoopMode } from "../../types/music.js";
 import { buildLoopEmbed } from "../embeds.js";
-import { replyWithPlayerCardSync, type PlayerCardManager } from "../playerCardManager.js";
+import type { PlayerCardManager } from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
 export const loopCommand: SlashCommand = {
@@ -40,7 +40,7 @@ export const loopCommand: SlashCommand = {
     const voiceChannelId = member?.voice?.channelId ?? null;
     const mode = interaction.options.getString("mode", false) as LoopMode | null;
 
-    await interaction.deferReply();
+    await interaction.deferReply({ ephemeral: true });
 
     const result = await music.setLoop({
       guildId,
@@ -48,21 +48,16 @@ export const loopCommand: SlashCommand = {
       mode: mode ?? undefined,
     });
 
-    const queue = music.getQueue(guildId);
+    await interaction.editReply({
+      embeds: [buildLoopEmbed(result)],
+    });
+
     const loopLabel =
       result.mode === "single" ? "Single" : result.mode === "playlist" ? "Playlist" : "Off";
-    await replyWithPlayerCardSync({
-      cards,
-      guildId,
-      track: queue.current ?? result.currentTrack,
-      paused: queue.paused,
-      loopMode: result.mode,
+    await cards?.syncActiveCard(guildId, {
       actionNote: `Loop: ${loopLabel} (by ${interaction.user.tag})`,
-      sendReply: (components) =>
-        interaction.editReply({
-          embeds: [buildLoopEmbed(result)],
-          components,
-        }),
+      channelId: interaction.channelId,
+      ensureIfMissing: true,
     });
   },
 };

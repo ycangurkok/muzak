@@ -5,7 +5,7 @@ import {
 } from "discord.js";
 import type { MusicService } from "../../music/musicService.js";
 import { buildPauseEmbed } from "../embeds.js";
-import { replyWithPlayerCardSync, type PlayerCardManager } from "../playerCardManager.js";
+import type { PlayerCardManager } from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
 export const resumeCommand: SlashCommand = {
@@ -27,26 +27,21 @@ export const resumeCommand: SlashCommand = {
     const member = interaction.member as GuildMember | null;
     const voiceChannelId = member?.voice?.channelId ?? null;
 
-    await interaction.deferReply();
+    await interaction.deferReply({ ephemeral: true });
 
     const result = await music.resume({
       guildId,
       voiceChannelId,
     });
 
-    const queue = music.getQueue(guildId);
-    await replyWithPlayerCardSync({
-      cards,
-      guildId,
-      track: result.track,
-      paused: false,
-      loopMode: queue.loopMode,
+    await interaction.editReply({
+      embeds: [buildPauseEmbed(result)],
+    });
+
+    await cards?.syncActiveCard(guildId, {
       actionNote: `Resumed by ${interaction.user.tag}`,
-      sendReply: (components) =>
-        interaction.editReply({
-          embeds: [buildPauseEmbed(result)],
-          components,
-        }),
+      channelId: interaction.channelId,
+      ensureIfMissing: true,
     });
   },
 };

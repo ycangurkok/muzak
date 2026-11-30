@@ -6,10 +6,14 @@ import {
   type GuildPlayerAdapter,
   type HistoryEntry,
   type HistoryQuery,
+  type JumpRequest,
+  type JumpResult,
   type LeaveResult,
   type LoopMode,
   type LoopRequest,
   type LoopResult,
+  type MoveRequest,
+  type MoveResult,
   type MusicTrack,
   type PauseResult,
   type PlayerManagerAdapter,
@@ -19,6 +23,8 @@ import {
   type PlayResult,
   type PrevResult,
   type QueueSnapshot,
+  type RemoveRequest,
+  type RemoveResult,
   type RestartResult,
   type SearchTracksRequest,
   type SearchTracksResult,
@@ -196,7 +202,8 @@ export class MusicService {
     return this.withGuildLock(req.guildId, async () => {
       const wasIdle = !player.playing && !player.paused && player.currentTrack === null;
       const positionBeforeAdd = player.upcomingTracks.length;
-      await player.enqueue(tracksToAdd);
+      const insertIndex = !wasIdle && req.insertNext ? 0 : undefined;
+      await player.enqueue(tracksToAdd, insertIndex);
 
       if (wasIdle) {
         await player.playNext();
@@ -218,11 +225,15 @@ export class MusicService {
         track: tracksToAdd[0]!,
         addedCount: tracksToAdd.length,
         playlistName: searchResult.playlistName,
-        queuePosition: positionBeforeAdd + 1,
+        queuePosition: insertIndex === 0 ? 1 : positionBeforeAdd + 1,
         startedPlayback: false,
         cacheHit,
       };
     });
+  }
+
+  async playNext(req: PlayRequest): Promise<PlayResult> {
+    return this.play({ ...req, insertNext: true });
   }
 
   async skip(req: VoiceActionRequest): Promise<SkipResult> {
@@ -296,6 +307,7 @@ export class MusicService {
         playing: false,
         paused: false,
         loopMode: "off",
+        positionMs: 0,
       };
     }
 
@@ -306,6 +318,7 @@ export class MusicService {
       playing: player.playing,
       paused: player.paused,
       loopMode: player.loopMode,
+      positionMs: player.positionMs,
     };
   }
 
@@ -494,6 +507,107 @@ export class MusicService {
       return {
         shuffledCount,
         nextTrack: player.upcomingTracks[0]!,
+      };
+    });
+  }
+
+  async remove(req: RemoveRequest): Promise<RemoveResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const count = player.upcomingTracks.length;
+      if (count === 0) {
+        throw new MusicError("QUEUE_TOO_SHORT", "The upcoming queue is empty.");
+      }
+      if (!Number.isInteger(req.position) || req.position < 1 || req.position > count) {
+        throw new MusicError(
+          "INVALID_POSITION",
+          `Invalid queue position \`${req.position}\`. Choose a number between 1 and ${count}.`,
+        );
+      }
+
+      const removedTrack = await player.removeAt(req.position - 1);
+      if (!removedTrack) {
+        throw new MusicError("INVALID_POSITION", `Could not remove track at position #${req.position}.`);
+      }
+
+      this.notifyStateChange(req.guildId);
+      return {
+        removedTrack,
+        position: req.position,
+        remainingCount: player.upcomingTracks.length,
+      };
+    });
+  }
+
+  async move(req: MoveRequest): Promise<MoveResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const count = player.upcomingTracks.length;
+      if (count < 2) {
+        throw new MusicError(
+          "QUEUE_TOO_SHORT",
+          "Need at least 2 upcoming tracks in the queue to move a track.",
+        );
+      }
+      if (
+        !Number.isInteger(req.from) ||
+        !Number.isInteger(req.to) ||
+        req.from < 1 ||
+        req.from > count ||
+        req.to < 1 ||
+        req.to > count
+      ) {
+        throw new MusicError(
+          "INVALID_POSITION",
+          `Positions must be between 1 and ${count}.`,
+        );
+      }
+      if (req.from === req.to) {
+        throw new MusicError(
+          "INVALID_POSITION",
+          `Track #${req.from} is already at position #${req.to}.`,
+        );
+      }
+
+      const track = await player.move(req.from - 1, req.to - 1);
+      if (!track) {
+        throw new MusicError("INVALID_POSITION", `Could not move track #${req.from}.`);
+      }
+
+      this.notifyStateChange(req.guildId);
+      return {
+        track,
+        from: req.from,
+        to: req.to,
+      };
+    });
+  }
+
+  async jump(req: JumpRequest): Promise<JumpResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const count = player.upcomingTracks.length;
+      if (count === 0) {
+        throw new MusicError("QUEUE_TOO_SHORT", "The upcoming queue is empty.");
+      }
+      if (!Number.isInteger(req.position) || req.position < 1 || req.position > count) {
+        throw new MusicError(
+          "INVALID_POSITION",
+          `Invalid queue position \`${req.position}\`. Choose a number between 1 and ${count}.`,
+        );
+      }
+
+      const targetTrack = player.upcomingTracks[req.position - 1]!;
+      const skippedCount = req.position - 1 + (player.currentTrack ? 1 : 0);
+
+      this.dbHistoryCursor.delete(req.guildId);
+      await player.jumpTo(req.position - 1);
+      this.notifyStateChange(req.guildId);
+
+      return {
+        targetTrack,
+        skippedCount,
+        position: req.position,
       };
     });
   }

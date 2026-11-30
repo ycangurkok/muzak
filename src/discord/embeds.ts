@@ -9,19 +9,24 @@ import {
 import type {
   ClearResult,
   HistoryEntry,
+  JumpResult,
   LoopMode,
   LoopResult,
+  MoveResult,
   MusicTrack,
   PauseResult,
   PlayResult,
   PrevResult,
   QueueSnapshot,
+  RemoveResult,
   RestartResult,
   SearchTracksResult,
   SeekResult,
   ShuffleResult,
   SkipResult,
 } from "../types/music.js";
+
+export const QUEUE_PAGE_SIZE = 10;
 
 export const COLORS = {
   primary: 0x5865f2,
@@ -38,6 +43,8 @@ export const BUTTON_IDS = {
   skip: "muzak:skip",
   restart: "muzak:restart",
   cycleLoop: "muzak:cycle_loop",
+  queuePagePrefix: "muzak:queue_page:",
+  queuePageInfo: "muzak:queue_page_info",
 } as const;
 
 export const SELECT_IDS = {
@@ -147,10 +154,34 @@ export function buildSearchSelectRow(
   return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
 }
 
+export function formatProgressBar(
+  positionMs: number,
+  durationMs: number,
+  isStream = false,
+  segments = 14,
+): string {
+  if (isStream) return "🔴 LIVE";
+
+  const safeDuration = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+  const safePosition =
+    Number.isFinite(positionMs) && positionMs > 0 ? Math.min(positionMs, safeDuration) : 0;
+
+  const ratio = safeDuration > 0 ? safePosition / safeDuration : 0;
+  const clampedSegments = Math.max(2, Math.floor(segments));
+  const knobIndex = Math.min(
+    clampedSegments - 1,
+    Math.max(0, Math.round(ratio * (clampedSegments - 1))),
+  );
+  const bar = `${"━".repeat(knobIndex)}●${"─".repeat(clampedSegments - 1 - knobIndex)}`;
+
+  return `\`${formatDuration(safePosition)}\` ${bar} \`${formatDuration(safeDuration)}\``;
+}
+
 export interface NowPlayingEmbedOptions {
   paused?: boolean;
   loopMode?: LoopMode;
   upcomingCount?: number;
+  positionMs?: number;
   actionNote?: string | null;
 }
 
@@ -189,10 +220,15 @@ export function buildNowPlayingEmbed(
     footerParts.push(options.actionNote);
   }
 
+  const descriptionLines = [trackLink(track)];
+  if (options.positionMs !== undefined) {
+    descriptionLines.push(formatProgressBar(options.positionMs, track.durationMs, track.isStream));
+  }
+
   const embed = new EmbedBuilder()
     .setColor(paused ? COLORS.warning : COLORS.playing)
     .setTitle(paused ? "Paused" : "Now Playing")
-    .setDescription(trackLink(track))
+    .setDescription(descriptionLines.join("\n"))
     .addFields(fields)
     .setFooter({ text: footerParts.join(" • ") });
 
@@ -229,11 +265,14 @@ export function buildPlayResultEmbed(result: PlayResult): EmbedBuilder {
   if (result.mode === "playlist") {
     const title = result.startedPlayback ? "Playing Playlist" : "Queued Playlist";
     const playlistLabel = result.playlistName ? `**${result.playlistName}**` : "Playlist";
+    const addedNote = !result.startedPlayback && result.queuePosition === 1
+      ? " — added next in queue"
+      : "";
     const embed = new EmbedBuilder()
       .setColor(result.startedPlayback ? COLORS.playing : COLORS.queued)
       .setTitle(title)
       .setDescription(
-        `${playlistLabel} — added **${result.addedCount}** tracks.\n` +
+        `${playlistLabel} — added **${result.addedCount}** tracks${addedNote}.\n` +
           `${result.startedPlayback ? "Now playing" : "First up"}: ${trackLink(track)} \`[${duration}]\``,
       )
       .setFooter({ text: `Requested by ${track.requester.tag}` });
@@ -243,7 +282,7 @@ export function buildPlayResultEmbed(result: PlayResult): EmbedBuilder {
   }
 
   if (result.mode === "playing") {
-    return buildNowPlayingEmbed(track);
+    return buildNowPlayingEmbed(track, { positionMs: 0 });
   }
 
   const embed = new EmbedBuilder()
@@ -253,7 +292,11 @@ export function buildPlayResultEmbed(result: PlayResult): EmbedBuilder {
     .addFields(
       { name: "Channel", value: track.author, inline: true },
       { name: "Duration", value: duration, inline: true },
-      { name: "Position", value: `#${result.queuePosition}`, inline: true },
+      {
+        name: "Position",
+        value: result.queuePosition === 1 ? "#1 (Up Next)" : `#${result.queuePosition}`,
+        inline: true,
+      },
     )
     .setFooter({ text: `Requested by ${track.requester.tag}` });
 
@@ -451,13 +494,70 @@ export function buildSearchResultsEmbed(result: SearchTracksResult): EmbedBuilde
   return embed;
 }
 
-export function buildQueueEmbed(snapshot: QueueSnapshot): EmbedBuilder {
+export function buildRemoveEmbed(result: RemoveResult): EmbedBuilder {
+  const duration = formatDuration(result.removedTrack.durationMs, result.removedTrack.isStream);
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.warning)
+    .setTitle("Removed from Queue")
+    .setDescription(
+      `Removed #${result.position}: ${trackLink(result.removedTrack)} \`[${duration}]\`\n` +
+        `${result.remainingCount === 0 ? "Upcoming queue is now empty." : `**${result.remainingCount}** upcoming track${result.remainingCount === 1 ? "" : "s"} remaining.`}`,
+    );
+
+  if (result.removedTrack.artworkUrl) {
+    embed.setThumbnail(result.removedTrack.artworkUrl);
+  }
+  return embed;
+}
+
+export function buildMoveEmbed(result: MoveResult): EmbedBuilder {
+  const duration = formatDuration(result.track.durationMs, result.track.isStream);
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.primary)
+    .setTitle("Moved Track")
+    .setDescription(
+      `Moved ${trackLink(result.track)} \`[${duration}]\` from **#${result.from}** to **#${result.to}**.`,
+    );
+
+  if (result.track.artworkUrl) {
+    embed.setThumbnail(result.track.artworkUrl);
+  }
+  return embed;
+}
+
+export function buildJumpEmbed(result: JumpResult): EmbedBuilder {
+  const duration = formatDuration(result.targetTrack.durationMs, result.targetTrack.isStream);
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.playing)
+    .setTitle("Jumped in Queue")
+    .setDescription(
+      `Jumped to **#${result.position}**: ${trackLink(result.targetTrack)} \`[${duration}]\` ` +
+        `(skipped **${result.skippedCount}** track${result.skippedCount === 1 ? "" : "s"}).`,
+    );
+
+  if (result.targetTrack.artworkUrl) {
+    embed.setThumbnail(result.targetTrack.artworkUrl);
+  }
+  return embed;
+}
+
+export interface QueuePageResult {
+  embed: EmbedBuilder;
+  page: number;
+  totalPages: number;
+}
+
+export function buildQueuePage(snapshot: QueueSnapshot, requestedPage = 1): QueuePageResult {
   const embed = new EmbedBuilder().setColor(COLORS.primary).setTitle("Queue");
 
   if (!snapshot.current && snapshot.upcoming.length === 0) {
     embed.setDescription("The queue is empty. Use `/play` with a YouTube link to get started.");
-    return embed;
+    return { embed, page: 1, totalPages: 1 };
   }
+
+  const totalPages = Math.max(1, Math.ceil(snapshot.upcoming.length / QUEUE_PAGE_SIZE));
+  const rawPage = Number.isFinite(requestedPage) ? Math.floor(requestedPage) : 1;
+  const page = Math.max(1, Math.min(totalPages, rawPage));
 
   const sections: string[] = [];
 
@@ -470,18 +570,15 @@ export function buildQueueEmbed(snapshot: QueueSnapshot): EmbedBuilder {
   }
 
   if (snapshot.upcoming.length > 0) {
-    const shown = snapshot.upcoming.slice(0, 10);
+    const start = (page - 1) * QUEUE_PAGE_SIZE;
+    const shown = snapshot.upcoming.slice(start, start + QUEUE_PAGE_SIZE);
     const list = shown
       .map(
         (t, idx) =>
-          `\`${idx + 1}.\` ${trackLink(t)} \`[${formatDuration(t.durationMs, t.isStream)}]\` — *${t.requester.tag}*`,
+          `\`${start + idx + 1}.\` ${trackLink(t)} \`[${formatDuration(t.durationMs, t.isStream)}]\` — *${t.requester.tag}*`,
       )
       .join("\n");
-    const overflow =
-      snapshot.upcoming.length > shown.length
-        ? `\n*...and ${snapshot.upcoming.length - shown.length} more track(s).*`
-        : "";
-    sections.push(`**Up Next (${snapshot.upcoming.length}):**\n${list}${overflow}`);
+    sections.push(`**Up Next (${snapshot.upcoming.length}):**\n${list}`);
   } else {
     sections.push("**Up Next:** *Queue is empty.*");
   }
@@ -489,6 +586,9 @@ export function buildQueueEmbed(snapshot: QueueSnapshot): EmbedBuilder {
   embed.setDescription(sections.join("\n\n"));
 
   const footerParts: string[] = [];
+  if (totalPages > 1) {
+    footerParts.push(`Page ${page}/${totalPages}`);
+  }
   if (snapshot.loopMode === "single") {
     footerParts.push("Loop: Single");
   } else if (snapshot.loopMode === "playlist") {
@@ -501,7 +601,38 @@ export function buildQueueEmbed(snapshot: QueueSnapshot): EmbedBuilder {
     embed.setFooter({ text: footerParts.join(" • ") });
   }
 
-  return embed;
+  return { embed, page, totalPages };
+}
+
+export function buildQueuePaginationRow(
+  page: number,
+  totalPages: number,
+): ActionRowBuilder<ButtonBuilder> | null {
+  if (totalPages <= 1) return null;
+
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${BUTTON_IDS.queuePagePrefix}${Math.max(1, page - 1)}`)
+      .setLabel("Prev")
+      .setEmoji("◀️")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(page <= 1),
+    new ButtonBuilder()
+      .setCustomId(BUTTON_IDS.queuePageInfo)
+      .setLabel(`Page ${page} / ${totalPages}`)
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(true),
+    new ButtonBuilder()
+      .setCustomId(`${BUTTON_IDS.queuePagePrefix}${Math.min(totalPages, page + 1)}`)
+      .setLabel("Next")
+      .setEmoji("▶️")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(page >= totalPages),
+  );
+}
+
+export function buildQueueEmbed(snapshot: QueueSnapshot, page = 1): EmbedBuilder {
+  return buildQueuePage(snapshot, page).embed;
 }
 
 export function buildErrorEmbed(message: string): EmbedBuilder {

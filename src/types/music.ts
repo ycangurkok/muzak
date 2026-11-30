@@ -48,6 +48,9 @@ export interface GuildPlayerAdapter {
   setTextChannel(textChannelId: string): void;
   search(query: string, requester: TrackRequesterInfo, source?: string): Promise<TrackSearchResult>;
   enqueue(tracks: MusicTrack | MusicTrack[], index?: number): Promise<void>;
+  removeAt(index: number): Promise<MusicTrack | null>;
+  move(fromIndex: number, toIndex: number): Promise<MusicTrack | null>;
+  jumpTo(index: number): Promise<void>;
   playNext(): Promise<void>;
   playTrackNow(track: MusicTrack): Promise<void>;
   skip(): Promise<void>;
@@ -80,6 +83,7 @@ export interface PlayRequest {
   textChannelId: string;
   query: string;
   requester: TrackRequesterInfo;
+  insertNext?: boolean;
 }
 
 export interface PlayResult {
@@ -115,6 +119,7 @@ export interface QueueSnapshot {
   playing: boolean;
   paused: boolean;
   loopMode: LoopMode;
+  positionMs?: number;
 }
 
 export interface LeaveResult {
@@ -202,6 +207,37 @@ export interface ShuffleResult {
   nextTrack: MusicTrack;
 }
 
+export interface RemoveRequest extends VoiceActionRequest {
+  position: number;
+}
+
+export interface RemoveResult {
+  removedTrack: MusicTrack;
+  position: number;
+  remainingCount: number;
+}
+
+export interface MoveRequest extends VoiceActionRequest {
+  from: number;
+  to: number;
+}
+
+export interface MoveResult {
+  track: MusicTrack;
+  from: number;
+  to: number;
+}
+
+export interface JumpRequest extends VoiceActionRequest {
+  position: number;
+}
+
+export interface JumpResult {
+  targetTrack: MusicTrack;
+  skippedCount: number;
+  position: number;
+}
+
 export type MusicErrorCode =
   | "NOT_IN_VOICE"
   | "DIFFERENT_VOICE_CHANNEL"
@@ -214,6 +250,7 @@ export type MusicErrorCode =
   | "TIMESTAMP_OUT_OF_RANGE"
   | "NO_PREVIOUS_TRACK"
   | "QUEUE_TOO_SHORT"
+  | "INVALID_POSITION"
   | "HISTORY_NOT_FOUND"
   | "SEARCH_EXPIRED"
   | "INVALID_QUERY"

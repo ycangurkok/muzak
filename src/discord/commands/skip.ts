@@ -5,7 +5,11 @@ import {
 } from "discord.js";
 import type { MusicService } from "../../music/musicService.js";
 import { buildPlayerControlsRow, buildSkipEmbed } from "../embeds.js";
-import { toCardMessageHandle, type PlayerCardManager } from "../playerCardManager.js";
+import {
+  toCardMessageHandle,
+  type PlayerCardCommandScope,
+  type PlayerCardManager,
+} from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
 export const skipCommand: SlashCommand = {
@@ -29,14 +33,7 @@ export const skipCommand: SlashCommand = {
 
     await interaction.deferReply();
 
-    const runSkip = async (
-      scope?: {
-        hasActiveCard: () => boolean;
-        register: (handle: ReturnType<typeof toCardMessageHandle>, track: any) => Promise<void>;
-        sync: (actionNote?: string | null) => Promise<void>;
-        finalize: (title: string, description: string, lastTrack?: any) => Promise<void>;
-      },
-    ) => {
+    const runSkip = async (scope?: PlayerCardCommandScope) => {
       const result = await music.skip({
         guildId,
         voiceChannelId,
@@ -51,7 +48,13 @@ export const skipCommand: SlashCommand = {
         });
         if (scope) {
           if (hasCard) {
-            await scope.sync(`Skipped by ${interaction.user.tag}`);
+            await scope.sync({
+              actionNote: `Skipped by ${interaction.user.tag}`,
+              positionMsOverride: 0,
+              floatIfBuried: true,
+              forceFloat: true,
+              channelId: interaction.channelId,
+            });
           } else {
             await scope.register(toCardMessageHandle(replyMsg), result.nextTrack);
           }

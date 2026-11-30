@@ -16,9 +16,11 @@ export interface CardMessageHandle {
   id: string;
   channelId: string;
   edit: (payload: CardMessagePayload) => Promise<unknown>;
+  delete?: () => Promise<unknown>;
 }
 
 export interface PlayerCardChannel {
+  lastMessageId?: string | null;
   send: (payload: CardMessagePayload) => Promise<CardMessageHandle>;
 }
 
@@ -27,6 +29,17 @@ export interface PlayerCardManagerDeps {
   getQueue: (guildId: string) => QueueSnapshot;
   logger: Logger;
 }
+
+export interface SyncCardOptions {
+  actionNote?: string | null;
+  positionMsOverride?: number;
+  channelId?: string | null;
+  floatIfBuried?: boolean;
+  forceFloat?: boolean;
+  ensureIfMissing?: boolean;
+}
+
+export type SyncCardInput = string | null | SyncCardOptions;
 
 export interface PlayerCardCommandScope {
   hasActiveCard(): boolean;
@@ -40,7 +53,7 @@ export interface PlayerCardCommandScope {
     track: MusicTrack | null,
     renderKey: string,
   ): Promise<void>;
-  sync(actionNote?: string | null): Promise<void>;
+  sync(options?: SyncCardInput): Promise<void>;
   finalize(title: string, description: string, lastTrack?: MusicTrack | null): Promise<void>;
   clearTracked(): void;
 }
@@ -58,6 +71,7 @@ export function toCardMessageHandle(value: unknown): CardMessageHandle | null {
     id?: unknown;
     channelId?: unknown;
     edit?: unknown;
+    delete?: unknown;
   };
   if (
     typeof candidate.id !== "string" ||
@@ -67,10 +81,16 @@ export function toCardMessageHandle(value: unknown): CardMessageHandle | null {
     return null;
   }
   const editFn = candidate.edit as (payload: CardMessagePayload) => Promise<unknown>;
+  const deleteFn =
+    typeof candidate.delete === "function"
+      ? (candidate.delete as () => Promise<unknown>)
+      : null;
+
   return {
     id: candidate.id,
     channelId: candidate.channelId,
     edit: (payload) => editFn.call(value, payload),
+    ...(deleteFn ? { delete: () => deleteFn.call(value) } : {}),
   };
 }
 
@@ -84,8 +104,16 @@ export function buildPlayerCardRenderKey(
   loopMode: LoopMode,
   upcomingCount: number,
   actionNote?: string | null,
+  positionMs?: number,
 ): string {
-  return `${makeTrackKey(track) ?? ""}|${paused ? 1 : 0}|${loopMode}|${upcomingCount}|${actionNote ?? ""}`;
+  const sec = positionMs !== undefined ? Math.max(0, Math.floor(positionMs / 1000)) : "";
+  return `${makeTrackKey(track) ?? ""}|${paused ? 1 : 0}|${loopMode}|${upcomingCount}|${sec}|${actionNote ?? ""}`;
+}
+
+function normalizeSyncOptions(input?: SyncCardInput): SyncCardOptions {
+  if (input === undefined || input === null) return {};
+  if (typeof input === "string") return { actionNote: input };
+  return input;
 }
 
 export async function replyWithPlayerCardSync(params: {
@@ -95,9 +123,25 @@ export async function replyWithPlayerCardSync(params: {
   paused: boolean;
   loopMode: LoopMode;
   actionNote?: string | null;
+  positionMsOverride?: number;
+  channelId?: string | null;
+  floatIfBuried?: boolean;
+  forceFloat?: boolean;
   sendReply: (components: ActionRowBuilder<ButtonBuilder>[]) => Promise<unknown>;
 }): Promise<void> {
-  const { cards, guildId, track, paused, loopMode, actionNote, sendReply } = params;
+  const {
+    cards,
+    guildId,
+    track,
+    paused,
+    loopMode,
+    actionNote,
+    positionMsOverride,
+    channelId,
+    floatIfBuried,
+    forceFloat,
+    sendReply,
+  } = params;
   if (!cards) {
     await sendReply([buildPlayerControlsRow(paused, loopMode)]);
     return;
@@ -107,7 +151,13 @@ export async function replyWithPlayerCardSync(params: {
     const hasCard = scope.hasActiveCard();
     const replyMsg = await sendReply(hasCard ? [] : [buildPlayerControlsRow(paused, loopMode)]);
     if (hasCard) {
-      await scope.sync(actionNote);
+      await scope.sync({
+        actionNote,
+        positionMsOverride,
+        channelId,
+        floatIfBuried,
+        forceFloat,
+      });
     } else if (track) {
       await scope.register(toCardMessageHandle(replyMsg), track);
     }
@@ -138,7 +188,7 @@ export class PlayerCardManager {
           this.registerUnlocked(guildId, handle, track, renderKey),
         markUpdated: (handle, track, renderKey) =>
           this.markUpdatedUnlocked(guildId, handle, track, renderKey),
-        sync: (actionNote) => this.syncUnlocked(guildId, actionNote),
+        sync: (options) => this.syncUnlocked(guildId, options),
         finalize: (title, description, lastTrack) =>
           this.finalizeUnlocked(guildId, title, description, lastTrack),
         clearTracked: () => {
@@ -163,11 +213,14 @@ export class PlayerCardManager {
       }
 
       const queue = this.deps.getQueue(guildId);
+      const positionMs = 0;
       const renderKey = buildPlayerCardRenderKey(
         track,
         queue.paused,
         queue.loopMode,
         queue.upcoming.length,
+        undefined,
+        positionMs,
       );
       const payload: CardMessagePayload = {
         embeds: [
@@ -175,15 +228,26 @@ export class PlayerCardManager {
             paused: queue.paused,
             loopMode: queue.loopMode,
             upcomingCount: queue.upcoming.length,
+            positionMs,
           }),
         ],
         components: [buildPlayerControlsRow(queue.paused, queue.loopMode)],
       };
 
-      let fallbackChannelId = textChannelId;
+      const targetChannelId = textChannelId ?? existing?.handle.channelId ?? null;
+      const targetChannel = targetChannelId ? await this.deps.getChannel(targetChannelId) : null;
 
       if (existing) {
-        fallbackChannelId = fallbackChannelId ?? existing.handle.channelId;
+        const channelChanged = targetChannelId !== null && targetChannelId !== existing.handle.channelId;
+        const buried = Boolean(
+          targetChannel?.lastMessageId && targetChannel.lastMessageId !== existing.handle.id,
+        );
+
+        if ((channelChanged || buried) && targetChannel) {
+          await this.sendFreshCardUnlocked(guildId, targetChannel, payload, track, renderKey, existing);
+          return;
+        }
+
         try {
           await existing.handle.edit(payload);
           existing.trackKey = nextKey;
@@ -199,31 +263,13 @@ export class PlayerCardManager {
         }
       }
 
-      if (!fallbackChannelId) return;
-
-      const channel = await this.deps.getChannel(fallbackChannelId);
-      if (!channel) return;
-
-      try {
-        const sent = await channel.send(payload);
-        this.activeCards.set(guildId, {
-          handle: sent,
-          trackKey: nextKey,
-          lastTrack: track,
-          lastRenderKey: renderKey,
-        });
-      } catch (error) {
-        this.deps.logger.warn("Failed to send live player card", {
-          guildId,
-          channelId: fallbackChannelId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+      if (!targetChannel) return;
+      await this.sendFreshCardUnlocked(guildId, targetChannel, payload, track, renderKey, null);
     });
   }
 
-  async syncActiveCard(guildId: string, actionNote?: string | null): Promise<void> {
-    await this.withGuildLock(guildId, () => this.syncUnlocked(guildId, actionNote));
+  async syncActiveCard(guildId: string, options?: SyncCardInput): Promise<void> {
+    await this.withGuildLock(guildId, () => this.syncUnlocked(guildId, options));
   }
 
   async finalizeCard(
@@ -288,39 +334,73 @@ export class PlayerCardManager {
     });
   }
 
-  private async syncUnlocked(guildId: string, actionNote?: string | null): Promise<void> {
+  private async syncUnlocked(guildId: string, optionsOrNote?: SyncCardInput): Promise<void> {
+    const opts = normalizeSyncOptions(optionsOrNote);
     const existing = this.activeCards.get(guildId);
-    if (!existing) return;
-
     const queue = this.deps.getQueue(guildId);
+
     if (!queue.current) {
-      await this.finalizeUnlocked(guildId, "Playback Finished", "Queue is now empty.");
+      if (existing) {
+        await this.finalizeUnlocked(guildId, "Playback Finished", "Queue is now empty.");
+      }
       return;
     }
 
+    const positionMs = opts.positionMsOverride ?? queue.positionMs ?? 0;
     const renderKey = buildPlayerCardRenderKey(
       queue.current,
       queue.paused,
       queue.loopMode,
       queue.upcoming.length,
-      actionNote,
+      opts.actionNote,
+      positionMs,
     );
+    const payload: CardMessagePayload = {
+      embeds: [
+        buildNowPlayingEmbed(queue.current, {
+          paused: queue.paused,
+          loopMode: queue.loopMode,
+          upcomingCount: queue.upcoming.length,
+          positionMs,
+          actionNote: opts.actionNote,
+        }),
+      ],
+      components: [buildPlayerControlsRow(queue.paused, queue.loopMode)],
+    };
+
+    if (!existing) {
+      if (opts.ensureIfMissing && opts.channelId) {
+        const channel = await this.deps.getChannel(opts.channelId);
+        if (channel) {
+          await this.sendFreshCardUnlocked(guildId, channel, payload, queue.current, renderKey, null);
+        }
+      }
+      return;
+    }
+
+    const targetChannelId = opts.channelId ?? existing.handle.channelId;
+    const channelChanged = targetChannelId !== existing.handle.channelId;
+    let shouldFloat = Boolean(opts.forceFloat || channelChanged);
+    let targetChannel: PlayerCardChannel | null = null;
+
+    if (opts.floatIfBuried || opts.forceFloat || channelChanged) {
+      targetChannel = await this.deps.getChannel(targetChannelId);
+      if (!shouldFloat && opts.floatIfBuried && targetChannel?.lastMessageId) {
+        shouldFloat = targetChannel.lastMessageId !== existing.handle.id;
+      }
+    }
+
+    if (shouldFloat && targetChannel) {
+      await this.sendFreshCardUnlocked(guildId, targetChannel, payload, queue.current, renderKey, existing);
+      return;
+    }
+
     if (existing.lastRenderKey === renderKey) {
       return;
     }
 
     try {
-      await existing.handle.edit({
-        embeds: [
-          buildNowPlayingEmbed(queue.current, {
-            paused: queue.paused,
-            loopMode: queue.loopMode,
-            upcomingCount: queue.upcoming.length,
-            actionNote,
-          }),
-        ],
-        components: [buildPlayerControlsRow(queue.paused, queue.loopMode)],
-      });
+      await existing.handle.edit(payload);
       existing.trackKey = makeTrackKey(queue.current);
       existing.lastTrack = queue.current;
       existing.lastRenderKey = renderKey;
@@ -330,6 +410,46 @@ export class PlayerCardManager {
         error: error instanceof Error ? error.message : String(error),
       });
       this.activeCards.delete(guildId);
+      if (opts.ensureIfMissing && targetChannelId) {
+        const fallbackChannel = targetChannel ?? (await this.deps.getChannel(targetChannelId));
+        if (fallbackChannel) {
+          await this.sendFreshCardUnlocked(
+            guildId,
+            fallbackChannel,
+            payload,
+            queue.current,
+            renderKey,
+            null,
+          );
+        }
+      }
+    }
+  }
+
+  private async sendFreshCardUnlocked(
+    guildId: string,
+    channel: PlayerCardChannel,
+    payload: CardMessagePayload,
+    track: MusicTrack,
+    renderKey: string,
+    previousCard: TrackedCard | null,
+  ): Promise<void> {
+    try {
+      const sent = await channel.send(payload);
+      if (previousCard && previousCard.handle.id !== sent.id) {
+        await this.retireCard(guildId, previousCard);
+      }
+      this.activeCards.set(guildId, {
+        handle: sent,
+        trackKey: makeTrackKey(track),
+        lastTrack: track,
+        lastRenderKey: renderKey,
+      });
+    } catch (error) {
+      this.deps.logger.warn("Failed to send live player card", {
+        guildId,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
@@ -358,6 +478,19 @@ export class PlayerCardManager {
   }
 
   private async retireCard(guildId: string, card: TrackedCard): Promise<void> {
+    if (card.handle.delete) {
+      try {
+        await card.handle.delete();
+        return;
+      } catch (error) {
+        this.deps.logger.debug("Failed to delete previous player card; stripping components instead", {
+          guildId,
+          messageId: card.handle.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
     try {
       await card.handle.edit({ components: [] });
     } catch (error) {

@@ -277,6 +277,24 @@ class LavalinkGuildPlayerAdapter implements GuildPlayerAdapter {
     await this.player.queue.add(nativeTracks, index);
   }
 
+  async removeAt(index: number): Promise<MusicTrack | null> {
+    const spliced = await this.player.queue.splice(index, 1);
+    const removed = Array.isArray(spliced) ? spliced[0] : spliced;
+    return removed ? lavalinkTrackToMusicTrack(removed) : null;
+  }
+
+  async move(fromIndex: number, toIndex: number): Promise<MusicTrack | null> {
+    const spliced = await this.player.queue.splice(fromIndex, 1);
+    const moved = Array.isArray(spliced) ? spliced[0] : spliced;
+    if (!moved) return null;
+    await this.player.queue.splice(toIndex, 0, moved);
+    return lavalinkTrackToMusicTrack(moved);
+  }
+
+  async jumpTo(index: number): Promise<void> {
+    await this.player.skip(index + 1, false);
+  }
+
   async playNext(): Promise<void> {
     await this.player.play({ paused: false });
   }

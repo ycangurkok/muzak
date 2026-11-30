@@ -2,6 +2,8 @@ import type { HistoryRepository } from "../db/historyRepository.js";
 import type { Logger } from "../utils/logger.js";
 import {
   MusicError,
+  type AutoplayRequest,
+  type AutoplayResult,
   type ClearResult,
   type GuildPlayerAdapter,
   type HistoryEntry,
@@ -36,6 +38,12 @@ import {
   type TrackSearchResult,
   type VoiceActionRequest,
 } from "../types/music.js";
+import {
+  AUTOPLAY_REQUESTER,
+  buildAutoplayQuery,
+  normalizeTrackTitleForDedup,
+  pickAutoplayTracks,
+} from "./autoplay.js";
 import {
   parseSpotifyUrl,
   resolveSpotifyTrackWithSearch,
@@ -82,6 +90,8 @@ export class MusicService {
   private readonly guildLocks = new Map<string, Promise<void>>();
   /** In-memory search sessions backing /search pick menus */
   private readonly searchSessions = new Map<string, SearchSessionEntry>();
+  /** Per-guild Autoplay / Radio toggle */
+  private readonly autoplayEnabled = new Set<string>();
   private searchSessionCounter = 0;
 
   constructor(deps: MusicServiceDeps) {
@@ -246,6 +256,14 @@ export class MusicService {
       }
 
       const skippedTrack = current!;
+      if (
+        player.upcomingTracks.length === 0 &&
+        player.loopMode === "off" &&
+        this.autoplayEnabled.has(req.guildId)
+      ) {
+        await this.resolveAndEnqueueAutoplayUnlocked(req.guildId, player, skippedTrack);
+      }
+
       const nextTrack =
         player.upcomingTracks[0] ?? (player.loopMode === "playlist" ? skippedTrack : null);
 
@@ -308,6 +326,7 @@ export class MusicService {
         paused: false,
         loopMode: "off",
         positionMs: 0,
+        autoplay: false,
       };
     }
 
@@ -319,13 +338,67 @@ export class MusicService {
       paused: player.paused,
       loopMode: player.loopMode,
       positionMs: player.positionMs,
+      autoplay: this.autoplayEnabled.has(guildId),
     };
+  }
+
+  isAutoplayEnabled(guildId: string): boolean {
+    return this.autoplayEnabled.has(guildId);
+  }
+
+  clearAutoplay(guildId: string): void {
+    this.autoplayEnabled.delete(guildId);
+  }
+
+  async setAutoplay(req: AutoplayRequest): Promise<AutoplayResult> {
+    return this.withGuildLock(req.guildId, async () => {
+      const player = this.requireSameVoicePlayer(req);
+      const hasActivity =
+        player.currentTrack !== null ||
+        player.playing ||
+        player.paused ||
+        player.upcomingTracks.length > 0;
+
+      if (!hasActivity) {
+        throw new MusicError(
+          "NOTHING_PLAYING",
+          "Play something first so Autoplay has a track to base recommendations on.",
+        );
+      }
+
+      const previousEnabled = this.autoplayEnabled.has(req.guildId);
+      const enabled = req.enabled ?? !previousEnabled;
+      if (enabled) {
+        this.autoplayEnabled.add(req.guildId);
+      } else {
+        this.autoplayEnabled.delete(req.guildId);
+      }
+
+      this.notifyStateChange(req.guildId);
+      return {
+        enabled,
+        previousEnabled,
+        currentTrack: player.currentTrack,
+      };
+    });
+  }
+
+  async handleAutoplay(
+    guildId: string,
+    lastPlayedTrack: MusicTrack | null,
+  ): Promise<MusicTrack | null> {
+    return this.withGuildLock(guildId, async () => {
+      const player = this.players.getPlayer(guildId);
+      if (!player) return null;
+      return this.resolveAndEnqueueAutoplayUnlocked(guildId, player, lastPlayedTrack);
+    });
   }
 
   async leave(req: VoiceActionRequest): Promise<LeaveResult> {
     const player = this.requireSameVoicePlayer(req);
     const voiceChannelId = player.voiceChannelId;
     this.dbHistoryCursor.delete(req.guildId);
+    this.autoplayEnabled.delete(req.guildId);
     await player.destroy();
     this.notifyStateChange(req.guildId);
     return { voiceChannelId };
@@ -345,6 +418,7 @@ export class MusicService {
       }
 
       this.dbHistoryCursor.delete(req.guildId);
+      this.autoplayEnabled.delete(req.guildId);
       await player.stopAndClear();
       this.notifyStateChange(req.guildId);
 
@@ -989,6 +1063,89 @@ export class MusicService {
 
     this.dbHistoryCursor.set(guildId, candidate.id);
     return candidate.track;
+  }
+
+  private async resolveAndEnqueueAutoplayUnlocked(
+    guildId: string,
+    player: GuildPlayerAdapter,
+    lastPlayedTrack: MusicTrack | null,
+  ): Promise<MusicTrack | null> {
+    if (!this.autoplayEnabled.has(guildId)) return null;
+    if (!player.connected || player.loopMode !== "off") return null;
+
+    const seedTrack =
+      lastPlayedTrack ??
+      player.previousTracks[0] ??
+      this.history.getRecent(guildId, 1)[0]?.track ??
+      null;
+    if (!seedTrack) return null;
+
+    const primaryQuery = buildAutoplayQuery(seedTrack);
+    let searchResult = await player
+      .search(primaryQuery.query, AUTOPLAY_REQUESTER, primaryQuery.source)
+      .catch(() => null);
+
+    if (
+      (!searchResult || searchResult.loadType === "error" || searchResult.tracks.length === 0) &&
+      primaryQuery.source === undefined
+    ) {
+      const cleanAuthor = seedTrack.author.replace(/\s*-\s*topic$/i, "").trim();
+      const fallbackQuery =
+        cleanAuthor && cleanAuthor.toLowerCase() !== "unknown artist"
+          ? `${cleanAuthor} - ${seedTrack.title}`
+          : seedTrack.title;
+      searchResult = await player
+        .search(fallbackQuery, AUTOPLAY_REQUESTER, "ytmsearch")
+        .catch(() => null);
+    }
+
+    if (!searchResult || searchResult.loadType === "error" || searchResult.tracks.length === 0) {
+      return null;
+    }
+
+    const recent50 = this.history.getRecent(guildId, 50);
+    const buildExclusions = (historyLimit: number) => {
+      const ids = new Set<string>();
+      const titles = new Set<string>();
+      const add = (t: MusicTrack | null | undefined) => {
+        if (!t) return;
+        ids.add(t.identifier);
+        const norm = normalizeTrackTitleForDedup(t.title);
+        if (norm) titles.add(norm);
+      };
+      add(seedTrack);
+      add(player.currentTrack);
+      for (const t of player.upcomingTracks) add(t);
+      for (const t of player.previousTracks) add(t);
+      for (const rec of recent50.slice(0, historyLimit)) add(rec.track);
+      return { ids, titles };
+    };
+
+    const wide = buildExclusions(50);
+    let pickedList = pickAutoplayTracks(searchResult.tracks, wide.ids, wide.titles, 1);
+
+    if (pickedList.length === 0) {
+      const narrow = buildExclusions(10);
+      pickedList = pickAutoplayTracks(searchResult.tracks, narrow.ids, narrow.titles, 1);
+    }
+
+    const candidate = pickedList[0];
+    if (!candidate) return null;
+
+    const picked: MusicTrack = {
+      ...candidate,
+      requester: { ...AUTOPLAY_REQUESTER },
+    };
+
+    await player.enqueue(picked);
+    this.logger.info("Autoplay queued related track", {
+      guildId,
+      title: picked.title,
+      author: picked.author,
+      identifier: picked.identifier,
+    });
+    this.notifyStateChange(guildId);
+    return picked;
   }
 
   private async withGuildLock<T>(guildId: string, fn: () => Promise<T>): Promise<T> {

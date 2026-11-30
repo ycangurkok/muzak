@@ -8,6 +8,7 @@ import type { AppConfig } from "../../config.js";
 import type { MusicService } from "../../music/musicService.js";
 import type { Logger } from "../../utils/logger.js";
 import type { PlayerCardManager } from "../playerCardManager.js";
+import { autoplayCommand } from "./autoplay.js";
 import { clearCommand } from "./clear.js";
 import { historyCommand } from "./history.js";
 import { jumpCommand } from "./jump.js";
@@ -49,6 +50,7 @@ export const ALL_COMMANDS: SlashCommand[] = [
   restartCommand,
   seekCommand,
   loopCommand,
+  autoplayCommand,
   shuffleCommand,
   removeCommand,
   moveCommand,

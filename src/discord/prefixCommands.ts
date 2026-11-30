@@ -3,6 +3,7 @@ import { MusicError, type LoopMode } from "../types/music.js";
 import type { MusicService } from "../music/musicService.js";
 import type { Logger } from "../utils/logger.js";
 import {
+  buildAutoplayEmbed,
   buildClearEmbed,
   buildErrorEmbed,
   buildHistoryEmbed,
@@ -188,6 +189,7 @@ export async function handlePrefixMessage(
 
         const currentTrack = queue.current;
         const positionMs = queue.positionMs ?? 0;
+        const autoplay = Boolean(queue.autoplay);
         const renderKey = buildPlayerCardRenderKey(
           currentTrack,
           queue.paused,
@@ -195,6 +197,7 @@ export async function handlePrefixMessage(
           queue.upcoming.length,
           undefined,
           positionMs,
+          autoplay,
         );
         const runNowPlaying = async (scope?: PlayerCardCommandScope) => {
           const replyMsg = await sendReply(message, {
@@ -202,6 +205,7 @@ export async function handlePrefixMessage(
               buildNowPlayingEmbed(currentTrack, {
                 paused: queue.paused,
                 loopMode: queue.loopMode,
+                autoplay,
                 upcomingCount: queue.upcoming.length,
                 positionMs,
               }),
@@ -458,6 +462,35 @@ export async function handlePrefixMessage(
         break;
       }
 
+      case "autoplay":
+      case "ap":
+      case "radio": {
+        const enabledArg = parsePrefixAutoplayArg(parsed.args);
+        const result = await music.setAutoplay({
+          guildId,
+          voiceChannelId,
+          enabled: enabledArg,
+        });
+        const queue = music.getQueue(guildId);
+        await replyWithPlayerCardSync({
+          cards,
+          guildId,
+          track: queue.current ?? result.currentTrack,
+          paused: queue.paused,
+          loopMode: queue.loopMode,
+          actionNote: `Autoplay: ${result.enabled ? "On" : "Off"} (by ${message.author.tag})`,
+          channelId: message.channelId,
+          floatIfBuried: true,
+          forceFloat: true,
+          sendReply: (components) =>
+            sendReply(message, {
+              embeds: [buildAutoplayEmbed(result)],
+              components,
+            }),
+        });
+        break;
+      }
+
       case "shuffle":
       case "sh": {
         const result = await music.shuffle({
@@ -697,4 +730,19 @@ function parsePositiveIntArg(raw: string, usage: string): number {
     throw new MusicError("INVALID_POSITION", `Position must be 1 or greater. Usage: \`${usage}\`.`);
   }
   return value;
+}
+
+function parsePrefixAutoplayArg(raw: string): boolean | undefined {
+  const arg = raw.trim().toLowerCase();
+  if (!arg) return undefined;
+  if (arg === "on" || arg === "true" || arg === "enable" || arg === "enabled" || arg === "1") {
+    return true;
+  }
+  if (arg === "off" || arg === "false" || arg === "disable" || arg === "disabled" || arg === "0") {
+    return false;
+  }
+  throw new MusicError(
+    "INVALID_QUERY",
+    `Unknown autoplay option "${raw.trim()}". Use \`on\`, \`off\`, or omit to toggle.`,
+  );
 }

@@ -351,6 +351,7 @@ class LavalinkGuildPlayerAdapter implements GuildPlayerAdapter {
 
 export class LavalinkPlayerManagerAdapter implements PlayerManagerAdapter {
   readonly manager: LavalinkManager;
+  private autoplayHandler: ((guildId: string, lastPlayedTrack: MusicTrack | null) => Promise<void>) | null = null;
 
   constructor(
     private readonly client: Client,
@@ -381,9 +382,19 @@ export class LavalinkPlayerManagerAdapter implements PlayerManagerAdapter {
         defaultSearchPlatform: "ytsearch",
         clientBasedPositionUpdateInterval: 150,
         volumeDecrementer: 1,
+        minAutoPlayMs: 1_000,
         onDisconnect: {
           autoReconnect: false,
           destroyPlayer: true,
+        },
+        onEmptyQueue: {
+          autoPlayFunction: async (player, lastPlayedTrack) => {
+            if (!this.autoplayHandler) return;
+            const normalized = lastPlayedTrack
+              ? lavalinkTrackToMusicTrack(lastPlayedTrack)
+              : null;
+            await this.autoplayHandler(player.guildId, normalized);
+          },
         },
       },
       queueOptions: {
@@ -392,6 +403,12 @@ export class LavalinkPlayerManagerAdapter implements PlayerManagerAdapter {
     });
 
     this.attachNodeLogging();
+  }
+
+  setAutoplayHandler(
+    handler: (guildId: string, lastPlayedTrack: MusicTrack | null) => Promise<void>,
+  ): void {
+    this.autoplayHandler = handler;
   }
 
   private attachNodeLogging(): void {

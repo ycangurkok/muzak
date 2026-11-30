@@ -53,6 +53,8 @@ async function main(): Promise<void> {
     });
   }
 
+  let musicService: MusicService | null = null;
+
   const presenceManager = new PresenceManager({
     setBotPresence: (data) => {
       client.user?.setPresence(data);
@@ -65,6 +67,7 @@ async function main(): Promise<void> {
         paused: player.paused,
         upcomingCount: player.upcomingTracks.length,
         loopMode: player.loopMode,
+        autoplay: musicService?.isAutoplayEnabled(player.guildId) ?? false,
       })),
     formatOptions: {
       prefixCommandsEnabled: config.prefixCommandsEnabled,
@@ -75,7 +78,7 @@ async function main(): Promise<void> {
 
   let autoLeaveManager: AutoLeaveManager | null = null;
 
-  const musicService = new MusicService({
+  musicService = new MusicService({
     players: lavalinkAdapter,
     history: historyRepo,
     trackCache,
@@ -85,6 +88,10 @@ async function main(): Promise<void> {
       presenceManager.scheduleSync();
       autoLeaveManager?.evaluateGuild(guildId);
     },
+  });
+
+  lavalinkAdapter.setAutoplayHandler(async (guildId, lastPlayedTrack) => {
+    await musicService!.handleAutoplay(guildId, lastPlayedTrack);
   });
 
   const playerCardManager = new PlayerCardManager({
@@ -103,7 +110,7 @@ async function main(): Promise<void> {
       }
       return null;
     },
-    getQueue: (guildId) => musicService.getQueue(guildId),
+    getQueue: (guildId) => musicService!.getQueue(guildId),
     logger,
   });
 
@@ -168,7 +175,7 @@ async function main(): Promise<void> {
   lavalinkAdapter.manager.on("trackStart", (player, track) => {
     if (!track) return;
     const normalized = lavalinkTrackToMusicTrack(track);
-    musicService.recordTrackStarted(player.guildId, normalized);
+    musicService!.recordTrackStarted(player.guildId, normalized);
     presenceManager.scheduleSync();
     autoLeaveManager?.evaluateGuild(player.guildId);
     void playerCardManager.onTrackStart(player.guildId, normalized, player.textChannelId ?? null);
@@ -196,6 +203,7 @@ async function main(): Promise<void> {
 
   lavalinkAdapter.manager.on("playerDisconnect", (player) => {
     presenceManager.scheduleSync();
+    musicService!.clearAutoplay(player.guildId);
     autoLeaveManager?.clearGuild(player.guildId);
     void playerCardManager.onPlayerEnded(
       player.guildId,
@@ -206,6 +214,7 @@ async function main(): Promise<void> {
 
   lavalinkAdapter.manager.on("playerDestroy", (player) => {
     presenceManager.scheduleSync();
+    musicService!.clearAutoplay(player.guildId);
     autoLeaveManager?.clearGuild(player.guildId);
     void playerCardManager.onPlayerEnded(
       player.guildId,
@@ -259,7 +268,7 @@ async function main(): Promise<void> {
   });
 
   client.on(Events.InteractionCreate, (interaction) => {
-    void handleInteraction(interaction, musicService, logger, playerCardManager);
+    void handleInteraction(interaction, musicService!, logger, playerCardManager);
   });
 
   if (config.prefixCommandsEnabled) {
@@ -267,7 +276,7 @@ async function main(): Promise<void> {
       void handlePrefixMessage(
         message,
         config.commandPrefix,
-        musicService,
+        musicService!,
         logger,
         playerCardManager,
       );

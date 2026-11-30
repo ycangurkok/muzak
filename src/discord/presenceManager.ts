@@ -13,6 +13,7 @@ export interface GuildPlaybackSummary {
   paused: boolean;
   upcomingCount: number;
   loopMode: LoopMode;
+  autoplay?: boolean;
 }
 
 export interface PresenceFormatOptions {
@@ -87,6 +88,9 @@ export function buildPresencePayload(
       suffixParts.push("🔂 Loop");
     } else if (player.loopMode === "playlist") {
       suffixParts.push("🔁 Loop");
+    }
+    if (player.autoplay) {
+      suffixParts.push("📻 Radio");
     }
     if (player.upcomingCount > 0) {
       suffixParts.push(`+${player.upcomingCount} queued`);

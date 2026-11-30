@@ -40,6 +40,7 @@ export const nowplayingCommand: SlashCommand = {
 
     const currentTrack = queue.current;
     const positionMs = queue.positionMs ?? 0;
+    const autoplay = Boolean(queue.autoplay);
     const renderKey = buildPlayerCardRenderKey(
       currentTrack,
       queue.paused,
@@ -47,6 +48,7 @@ export const nowplayingCommand: SlashCommand = {
       queue.upcoming.length,
       undefined,
       positionMs,
+      autoplay,
     );
 
     const run = async (
@@ -63,6 +65,7 @@ export const nowplayingCommand: SlashCommand = {
           buildNowPlayingEmbed(currentTrack, {
             paused: queue.paused,
             loopMode: queue.loopMode,
+            autoplay,
             upcomingCount: queue.upcoming.length,
             positionMs,
           }),

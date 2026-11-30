@@ -244,6 +244,7 @@ test("handleInteraction executes /play, /skip, button prev, and surfaces MusicEr
           getString: (_name: string) => query ?? null,
           getUser: () => null,
           getInteger: () => null,
+          getBoolean: () => null,
         },
         get deferred() { return deferred; },
         replied: false,
@@ -832,6 +833,7 @@ test("Single Live Player Card: /play registers card, queuing & slash commands sy
           getString: (_name: string) => query ?? null,
           getUser: () => null,
           getInteger: () => null,
+          getBoolean: () => null,
         },
         get deferred() { return deferred; },
         replied: false,
@@ -899,6 +901,14 @@ test("Single Live Player Card: /play registers card, queuing & slash commands sy
     const fields3 = (cardEdits[2]?.payload.embeds?.[0]?.toJSON().fields as Array<{ name: string; value: string }>) ?? [];
     assert.ok(fields3.some((f) => f.name === "Loop" && f.value.includes("Playlist")));
 
+    // 4a. /autoplay toggles Radio mode ephemerally and syncs msg-1 with Radio badge
+    await handleInteraction(makeSlash("autoplay"), service, silentLogger, cards);
+    assert.equal(replies.at(-1)?.commandName, "autoplay");
+    assert.equal(replies.at(-1)?.ephemeral, true);
+    assert.equal(service.getQueue("g1").autoplay, true);
+    const autoplayFields = (cardEdits.at(-1)?.payload.embeds?.[0]?.toJSON().fields as Array<{ name: string; value: string }>) ?? [];
+    assert.ok(autoplayFields.some((f) => f.name === "Radio" && f.value.includes("Autoplay")));
+
     // 4b. /nowplaying posts a public card with progress bar + controls and retires the previous card
     await handleInteraction(makeSlash("nowplaying"), service, silentLogger, cards);
     const npReply = replies.at(-1)!;
@@ -935,9 +945,11 @@ test("Single Live Player Card: /play registers card, queuing & slash commands sy
     assert.equal(cards.hasActiveCard("g1"), true);
     assert.equal(replies.at(-1)?.embeds[0]?.toJSON().title, "Now Playing");
 
-    // Disable playlist loop first (playlist -> off), then skipping song2 finishes playback
+    // Disable playlist loop (playlist -> off) and autoplay, then skipping song2 finishes playback
     await handleInteraction(makeBtn(BUTTON_IDS.cycleLoop), service, silentLogger, cards);
     assert.equal(service.getQueue("g1").loopMode, "off");
+    await handleInteraction(makeSlash("autoplay"), service, silentLogger, cards);
+    assert.equal(service.getQueue("g1").autoplay, false);
 
     await handleInteraction(makeBtn(BUTTON_IDS.skip), service, silentLogger, cards);
     assert.equal(cards.hasActiveCard("g1"), false);

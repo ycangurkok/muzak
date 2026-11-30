@@ -89,6 +89,7 @@ async function handleButtonInteraction(
         voiceChannelId,
       });
       const queue = music.getQueue(guildId);
+      const autoplay = Boolean(queue.autoplay);
       if (result.nextTrack) {
         const actionNote = `Skipped by ${interaction.user.tag}`;
         const positionMs = 0;
@@ -99,12 +100,14 @@ async function handleButtonInteraction(
           queue.upcoming.length,
           actionNote,
           positionMs,
+          autoplay,
         );
         const msg = await interaction.editReply({
           embeds: [
             buildNowPlayingEmbed(result.nextTrack, {
               paused: false,
               loopMode: queue.loopMode,
+              autoplay,
               upcomingCount: queue.upcoming.length,
               positionMs,
               actionNote,
@@ -137,6 +140,7 @@ async function handleButtonInteraction(
         voiceChannelId,
       });
       const queue = music.getQueue(guildId);
+      const autoplay = Boolean(queue.autoplay);
       const actionNote = result.fromDatabaseHistory
         ? `Previous (history) by ${interaction.user.tag}`
         : `Previous by ${interaction.user.tag}`;
@@ -148,12 +152,14 @@ async function handleButtonInteraction(
         queue.upcoming.length,
         actionNote,
         positionMs,
+        autoplay,
       );
       const msg = await interaction.editReply({
         embeds: [
           buildNowPlayingEmbed(result.track, {
             paused: false,
             loopMode: queue.loopMode,
+            autoplay,
             upcomingCount: queue.upcoming.length,
             positionMs,
             actionNote,
@@ -173,6 +179,7 @@ async function handleButtonInteraction(
         voiceChannelId,
       });
       const queue = music.getQueue(guildId);
+      const autoplay = Boolean(queue.autoplay);
       const actionNote = `${result.paused ? "Paused" : "Resumed"} by ${interaction.user.tag}`;
       const positionMs = queue.positionMs ?? 0;
       const renderKey = buildPlayerCardRenderKey(
@@ -182,12 +189,14 @@ async function handleButtonInteraction(
         queue.upcoming.length,
         actionNote,
         positionMs,
+        autoplay,
       );
       const msg = await interaction.editReply({
         embeds: [
           buildNowPlayingEmbed(result.track, {
             paused: result.paused,
             loopMode: queue.loopMode,
+            autoplay,
             upcomingCount: queue.upcoming.length,
             positionMs,
             actionNote,
@@ -207,6 +216,7 @@ async function handleButtonInteraction(
         voiceChannelId,
       });
       const queue = music.getQueue(guildId);
+      const autoplay = Boolean(queue.autoplay);
       const actionNote = result.resumed
         ? `Restarted & resumed by ${interaction.user.tag}`
         : `Restarted from 0:00 by ${interaction.user.tag}`;
@@ -218,12 +228,14 @@ async function handleButtonInteraction(
         queue.upcoming.length,
         actionNote,
         positionMs,
+        autoplay,
       );
       const msg = await interaction.editReply({
         embeds: [
           buildNowPlayingEmbed(result.track, {
             paused: false,
             loopMode: queue.loopMode,
+            autoplay,
             upcomingCount: queue.upcoming.length,
             positionMs,
             actionNote,
@@ -243,6 +255,7 @@ async function handleButtonInteraction(
         voiceChannelId,
       });
       const queue = music.getQueue(guildId);
+      const autoplay = Boolean(queue.autoplay);
       const currentTrack = queue.current ?? result.currentTrack;
       const loopLabel =
         result.mode === "single" ? "Single" : result.mode === "playlist" ? "Playlist" : "Off";
@@ -252,6 +265,7 @@ async function handleButtonInteraction(
         ? buildNowPlayingEmbed(currentTrack, {
             paused: queue.paused,
             loopMode: result.mode,
+            autoplay,
             upcomingCount: queue.upcoming.length,
             positionMs,
             actionNote,
@@ -265,6 +279,7 @@ async function handleButtonInteraction(
             queue.upcoming.length,
             actionNote,
             positionMs,
+            autoplay,
           )
         : `nolive|${result.mode}`;
       const msg = await interaction.editReply({

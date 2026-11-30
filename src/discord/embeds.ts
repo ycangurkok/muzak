@@ -7,6 +7,7 @@ import {
   StringSelectMenuOptionBuilder,
 } from "discord.js";
 import type {
+  AutoplayResult,
   ClearResult,
   HistoryEntry,
   JumpResult,
@@ -180,6 +181,7 @@ export function formatProgressBar(
 export interface NowPlayingEmbedOptions {
   paused?: boolean;
   loopMode?: LoopMode;
+  autoplay?: boolean;
   upcomingCount?: number;
   positionMs?: number;
   actionNote?: string | null;
@@ -191,6 +193,7 @@ export function buildNowPlayingEmbed(
 ): EmbedBuilder {
   const paused = options.paused ?? false;
   const loopMode = options.loopMode ?? "off";
+  const autoplay = options.autoplay ?? false;
   const upcomingCount = Math.max(0, options.upcomingCount ?? 0);
   const duration = formatDuration(track.durationMs, track.isStream);
 
@@ -211,6 +214,14 @@ export function buildNowPlayingEmbed(
     fields.push({
       name: "Loop",
       value: loopMode === "single" ? "🔂 Single" : "🔁 Playlist",
+      inline: true,
+    });
+  }
+
+  if (autoplay) {
+    fields.push({
+      name: "Radio",
+      value: "📻 Autoplay",
       inline: true,
     });
   }
@@ -432,6 +443,25 @@ export function buildLoopEmbed(result: LoopResult): EmbedBuilder {
     .setDescription("Looping is now disabled.");
 }
 
+export function buildAutoplayEmbed(result: AutoplayResult): EmbedBuilder {
+  if (result.enabled) {
+    const basedOn = result.currentTrack
+      ? `\nCurrently seeding from ${trackLink(result.currentTrack)}.`
+      : "";
+    return new EmbedBuilder()
+      .setColor(COLORS.playing)
+      .setTitle("Autoplay: On")
+      .setDescription(
+        `Radio mode is enabled — when the queue ends, Muzak will automatically queue related YouTube Mix tracks.${basedOn}`,
+      );
+  }
+
+  return new EmbedBuilder()
+    .setColor(COLORS.primary)
+    .setTitle("Autoplay: Off")
+    .setDescription("Radio autoplay is now disabled.");
+}
+
 export function buildShuffleEmbed(result: ShuffleResult): EmbedBuilder {
   const embed = new EmbedBuilder()
     .setColor(COLORS.primary)
@@ -593,6 +623,9 @@ export function buildQueuePage(snapshot: QueueSnapshot, requestedPage = 1): Queu
     footerParts.push("Loop: Single");
   } else if (snapshot.loopMode === "playlist") {
     footerParts.push("Loop: Playlist");
+  }
+  if (snapshot.autoplay) {
+    footerParts.push("📻 Autoplay");
   }
   if (snapshot.previous.length > 0) {
     footerParts.push(`${snapshot.previous.length} track(s) in session history — use /prev or /history`);

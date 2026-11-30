@@ -105,9 +105,10 @@ export function buildPlayerCardRenderKey(
   upcomingCount: number,
   actionNote?: string | null,
   positionMs?: number,
+  autoplay = false,
 ): string {
   const sec = positionMs !== undefined ? Math.max(0, Math.floor(positionMs / 1000)) : "";
-  return `${makeTrackKey(track) ?? ""}|${paused ? 1 : 0}|${loopMode}|${upcomingCount}|${sec}|${actionNote ?? ""}`;
+  return `${makeTrackKey(track) ?? ""}|${paused ? 1 : 0}|${loopMode}|${autoplay ? 1 : 0}|${upcomingCount}|${sec}|${actionNote ?? ""}`;
 }
 
 function normalizeSyncOptions(input?: SyncCardInput): SyncCardOptions {
@@ -214,6 +215,7 @@ export class PlayerCardManager {
 
       const queue = this.deps.getQueue(guildId);
       const positionMs = 0;
+      const autoplay = Boolean(queue.autoplay);
       const renderKey = buildPlayerCardRenderKey(
         track,
         queue.paused,
@@ -221,12 +223,14 @@ export class PlayerCardManager {
         queue.upcoming.length,
         undefined,
         positionMs,
+        autoplay,
       );
       const payload: CardMessagePayload = {
         embeds: [
           buildNowPlayingEmbed(track, {
             paused: queue.paused,
             loopMode: queue.loopMode,
+            autoplay,
             upcomingCount: queue.upcoming.length,
             positionMs,
           }),
@@ -347,6 +351,7 @@ export class PlayerCardManager {
     }
 
     const positionMs = opts.positionMsOverride ?? queue.positionMs ?? 0;
+    const autoplay = Boolean(queue.autoplay);
     const renderKey = buildPlayerCardRenderKey(
       queue.current,
       queue.paused,
@@ -354,12 +359,14 @@ export class PlayerCardManager {
       queue.upcoming.length,
       opts.actionNote,
       positionMs,
+      autoplay,
     );
     const payload: CardMessagePayload = {
       embeds: [
         buildNowPlayingEmbed(queue.current, {
           paused: queue.paused,
           loopMode: queue.loopMode,
+          autoplay,
           upcomingCount: queue.upcoming.length,
           positionMs,
           actionNote: opts.actionNote,

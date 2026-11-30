@@ -120,6 +120,7 @@ export interface QueueSnapshot {
   paused: boolean;
   loopMode: LoopMode;
   positionMs?: number;
+  autoplay?: boolean;
 }
 
 export interface LeaveResult {
@@ -199,6 +200,16 @@ export interface LoopRequest extends VoiceActionRequest {
 export interface LoopResult {
   mode: LoopMode;
   previousMode: LoopMode;
+  currentTrack: MusicTrack | null;
+}
+
+export interface AutoplayRequest extends VoiceActionRequest {
+  enabled?: boolean;
+}
+
+export interface AutoplayResult {
+  enabled: boolean;
+  previousEnabled: boolean;
   currentTrack: MusicTrack | null;
 }
 

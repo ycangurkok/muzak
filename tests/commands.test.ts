@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { loadConfig } from "../src/config.js";
 import { ALL_COMMANDS, COMMAND_MAP } from "../src/discord/commands/index.js";
 import {
+  buildAutoplayEmbed,
   buildClearEmbed,
   buildHistoryEmbed,
   buildHistorySelectRow,
@@ -47,6 +48,7 @@ const sampleTrack: MusicTrack = {
 test("Slash command registry exposes all commands with valid JSON", () => {
   const names = ALL_COMMANDS.map((c) => c.data.name).sort();
   assert.deepEqual(names, [
+    "autoplay",
     "clear",
     "history",
     "jump",
@@ -192,6 +194,14 @@ test("formatDuration and embed builders produce clean Discord payloads", () => {
   assert.equal(
     buildJumpEmbed({ targetTrack: sampleTrack, skippedCount: 3, position: 3 }).toJSON().title,
     "Jumped in Queue",
+  );
+  assert.equal(
+    buildAutoplayEmbed({ enabled: true, previousEnabled: false, currentTrack: sampleTrack }).toJSON().title,
+    "Autoplay: On",
+  );
+  assert.equal(
+    buildAutoplayEmbed({ enabled: false, previousEnabled: true, currentTrack: sampleTrack }).toJSON().title,
+    "Autoplay: Off",
   );
 
   assert.equal(

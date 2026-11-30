@@ -1614,3 +1614,96 @@ test("queue editing: playNext, remove, move, and jump", async () => {
     db.close();
   }
 });
+
+test("autoplay: toggles state, loads YouTube Mix RD<videoId>, deduplicates against SQLite history, falls back cleanly, and resets on clear", async () => {
+  const seenQueries: Array<{ query: string; source?: string }> = [];
+  const { db, service } = createHarness({
+    onSearch: async (query, requester, source) => {
+      seenQueries.push({ query, source });
+      if (query.includes("list=RDfailMix11111")) {
+        return { loadType: "empty", tracks: [], playlistName: null, exceptionMessage: null };
+      }
+      if (query.includes("list=RDseed1111111")) {
+        return {
+          loadType: "playlist",
+          playlistName: "Mix - Seed Track",
+          exceptionMessage: null,
+          tracks: [
+            makeTrack("seed1111111", requester),
+            makeTrack("playedBefore", requester),
+            makeTrack("related2222", requester),
+          ],
+        };
+      }
+      if (query.includes("list=RDrelated2222")) {
+        return {
+          loadType: "playlist",
+          playlistName: "Mix - Related 2",
+          exceptionMessage: null,
+          tracks: [
+            makeTrack("related2222", requester),
+            makeTrack("related3333", requester),
+          ],
+        };
+      }
+      const id = query.match(/v=([^&]+)/)?.[1] ?? "fallback999";
+      return {
+        loadType: source ? "search" : "track",
+        tracks: [makeTrack(id, requester)],
+        playlistName: null,
+        exceptionMessage: null,
+      };
+    },
+  });
+
+  try {
+    const req = { id: "u1", tag: "Alice" };
+    // Play "playedBefore" first so it's recorded in SQLite play_history
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://www.youtube.com/watch?v=playedBefore",
+      requester: req,
+    });
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc-1",
+      textChannelId: "tc-1",
+      query: "https://www.youtube.com/watch?v=seed1111111",
+      requester: req,
+    });
+    await service.skip({ guildId: "g1", voiceChannelId: "vc-1" });
+
+    // Enable autoplay
+    const toggled = await service.setAutoplay({ guildId: "g1", voiceChannelId: "vc-1" });
+    assert.equal(toggled.enabled, true);
+    assert.equal(toggled.previousEnabled, false);
+    assert.equal(service.isAutoplayEnabled("g1"), true);
+
+    // Trigger handleAutoplay at queue end -> queries RDseed1111111 and skips seed1111111 & playedBefore
+    const queued = await service.handleAutoplay("g1", service.getQueue("g1").current);
+    assert.equal(queued?.identifier, "related2222");
+    assert.equal(queued?.requester.tag, "Autoplay");
+    assert.ok(seenQueries.some((q) => q.query === "https://www.youtube.com/watch?v=seed1111111&list=RDseed1111111"));
+
+    // First skip moves into the queued autoplay track related2222
+    const skipToFirstAutoplay = await service.skip({ guildId: "g1", voiceChannelId: "vc-1" });
+    assert.equal(skipToFirstAutoplay.nextTrack?.identifier, "related2222");
+
+    // Skipping related2222 when upcoming is empty immediately resolves next autoplay track related3333
+    const skipChain = await service.skip({ guildId: "g1", voiceChannelId: "vc-1" });
+    assert.equal(skipChain.nextTrack?.identifier, "related3333");
+
+    // Failing RD mix falls back to ytmsearch
+    const fallbackTrack = makeTrack("failMix11111", req);
+    await service.handleAutoplay("g1", fallbackTrack);
+    assert.ok(seenQueries.some((q) => q.source === "ytmsearch"));
+
+    // /clear turns off autoplay cleanly
+    await service.clear({ guildId: "g1", voiceChannelId: "vc-1" });
+    assert.equal(service.isAutoplayEnabled("g1"), false);
+  } finally {
+    db.close();
+  }
+});

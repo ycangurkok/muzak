@@ -10,6 +10,8 @@ export interface MaskedStandaloneConfig {
   prefixCommandsEnabled: boolean;
   commandPrefix: string;
   defaultVolume: number;
+  emptyChannelDisconnectSec: number;
+  idleDisconnectSec: number;
   logLevel: string;
   spotifyLavaSrcEnabled: boolean;
   spotifyClientId: string;
@@ -23,6 +25,8 @@ export interface ConfigUpdatePayload {
   prefixCommandsEnabled?: boolean;
   commandPrefix?: string;
   defaultVolume?: number;
+  emptyChannelDisconnectSec?: number;
+  idleDisconnectSec?: number;
   logLevel?: string;
   spotifyLavaSrcEnabled?: boolean;
   spotifyClientId?: string;
@@ -284,7 +288,7 @@ function renderDashboardHtml(version: string): string {
         </div>
       </div>
       <details>
-        <summary>Advanced Settings (prefix, volume, log level, optional Spotify API)</summary>
+        <summary>Advanced Settings (prefix, volume, auto-leave, log level, optional Spotify API)</summary>
         <div class="row" style="margin-top:12px;">
           <div>
             <label for="commandPrefix">Command Prefix</label>
@@ -302,6 +306,18 @@ function renderDashboardHtml(version: string): string {
               <option value="warn">warn</option>
               <option value="error">error</option>
             </select>
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label for="emptyChannelDisconnectSec">Empty Voice Channel Auto-Leave (seconds)</label>
+            <input id="emptyChannelDisconnectSec" type="number" min="0" max="86400" value="60" />
+            <div class="hint">Disconnect after everyone leaves voice (default: 60s; 0 = disabled).</div>
+          </div>
+          <div>
+            <label for="idleDisconnectSec">Idle Queue Auto-Leave (seconds)</label>
+            <input id="idleDisconnectSec" type="number" min="0" max="86400" value="300" />
+            <div class="hint">Disconnect after queue finishes with nothing playing (default: 300s; 0 = disabled).</div>
           </div>
         </div>
         <div class="row">
@@ -417,6 +433,8 @@ async function loadConfigForm() {
   $("prefixCommandsEnabled").checked = Boolean(cfg.prefixCommandsEnabled);
   $("commandPrefix").value = cfg.commandPrefix || "!";
   $("defaultVolume").value = cfg.defaultVolume || 100;
+  $("emptyChannelDisconnectSec").value = cfg.emptyChannelDisconnectSec ?? 60;
+  $("idleDisconnectSec").value = cfg.idleDisconnectSec ?? 300;
   $("logLevel").value = cfg.logLevel || "info";
   $("spotifyLavaSrcEnabled").checked = Boolean(cfg.spotifyLavaSrcEnabled);
   $("spotifyClientId").value = cfg.spotifyClientId || "";
@@ -475,6 +493,8 @@ $("config-form").addEventListener("submit", async (e) => {
   msg.className = "msg";
   msg.textContent = "Saving...";
   try {
+    const emptySec = Number.parseInt($("emptyChannelDisconnectSec").value, 10);
+    const idleSec = Number.parseInt($("idleDisconnectSec").value, 10);
     await api("/api/config", {
       method: "POST",
       body: JSON.stringify({
@@ -484,6 +504,8 @@ $("config-form").addEventListener("submit", async (e) => {
         prefixCommandsEnabled: $("prefixCommandsEnabled").checked,
         commandPrefix: $("commandPrefix").value.trim() || "!",
         defaultVolume: Number.parseInt($("defaultVolume").value, 10) || 100,
+        emptyChannelDisconnectSec: Number.isFinite(emptySec) && emptySec >= 0 ? emptySec : 60,
+        idleDisconnectSec: Number.isFinite(idleSec) && idleSec >= 0 ? idleSec : 300,
         logLevel: $("logLevel").value,
         spotifyLavaSrcEnabled: $("spotifyLavaSrcEnabled").checked,
         spotifyClientId: $("spotifyClientId").value.trim(),

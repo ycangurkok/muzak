@@ -16,6 +16,7 @@ export interface AppConfig {
   defaultVolume: number;
   trackCacheTtlMs: number;
   trackCacheMaxEntries: number;
+  emptyChannelDisconnectMs: number;
   idleDisconnectMs: number;
   spotify: {
     lavaSrcEnabled: boolean;
@@ -89,6 +90,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     defaultVolume: parseIntEnv(env, "DEFAULT_VOLUME", 100, 1),
     trackCacheTtlMs: parseIntEnv(env, "TRACK_CACHE_TTL_MS", 300_000, 0),
     trackCacheMaxEntries: parseIntEnv(env, "TRACK_CACHE_MAX_ENTRIES", 250, 1),
+    emptyChannelDisconnectMs: parseIntEnv(env, "EMPTY_CHANNEL_DISCONNECT_MS", 60_000, 0),
     idleDisconnectMs: parseIntEnv(env, "IDLE_DISCONNECT_MS", 300_000, 0),
     spotify: {
       lavaSrcEnabled: parseBoolEnv(env, "SPOTIFY_LAVASRC_ENABLED", false),

@@ -91,6 +91,12 @@ Options:
 `);
 }
 
+function parseMsToSeconds(raw: string | undefined, defaultMs: number): number {
+  const parsed = raw?.trim() ? Number.parseInt(raw.trim(), 10) : Number.NaN;
+  const ms = Number.isFinite(parsed) && parsed >= 0 ? parsed : defaultMs;
+  return Math.round(ms / 1000);
+}
+
 function buildMaskedConfig(envValues: Record<string, string>): MaskedStandaloneConfig {
   return {
     hasDiscordToken: hasRequiredCredentials({
@@ -102,6 +108,8 @@ function buildMaskedConfig(envValues: Record<string, string>): MaskedStandaloneC
     prefixCommandsEnabled: (envValues.PREFIX_COMMANDS_ENABLED ?? "false").toLowerCase() === "true",
     commandPrefix: envValues.COMMAND_PREFIX || "!",
     defaultVolume: Number.parseInt(envValues.DEFAULT_VOLUME || "100", 10) || 100,
+    emptyChannelDisconnectSec: parseMsToSeconds(envValues.EMPTY_CHANNEL_DISCONNECT_MS, 60_000),
+    idleDisconnectSec: parseMsToSeconds(envValues.IDLE_DISCONNECT_MS, 300_000),
     logLevel: envValues.LOG_LEVEL || "info",
     spotifyLavaSrcEnabled: (envValues.SPOTIFY_LAVASRC_ENABLED ?? "false").toLowerCase() === "true",
     spotifyClientId: envValues.SPOTIFY_CLIENT_ID ?? "",
@@ -242,6 +250,17 @@ async function main(): Promise<void> {
       if (payload.defaultVolume !== undefined && Number.isFinite(payload.defaultVolume)) {
         const vol = Math.max(1, Math.min(200, Math.floor(payload.defaultVolume)));
         next.DEFAULT_VOLUME = String(vol);
+      }
+      if (
+        payload.emptyChannelDisconnectSec !== undefined &&
+        Number.isFinite(payload.emptyChannelDisconnectSec)
+      ) {
+        const sec = Math.max(0, Math.min(86_400, Math.floor(payload.emptyChannelDisconnectSec)));
+        next.EMPTY_CHANNEL_DISCONNECT_MS = String(sec * 1000);
+      }
+      if (payload.idleDisconnectSec !== undefined && Number.isFinite(payload.idleDisconnectSec)) {
+        const sec = Math.max(0, Math.min(86_400, Math.floor(payload.idleDisconnectSec)));
+        next.IDLE_DISCONNECT_MS = String(sec * 1000);
       }
       if (
         payload.logLevel === "debug" ||

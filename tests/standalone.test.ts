@@ -278,6 +278,8 @@ test("StandaloneWebServer enforces session token auth, masks secrets, saves conf
       prefixCommandsEnabled: true,
       commandPrefix: "!",
       defaultVolume: 100,
+      emptyChannelDisconnectSec: 60,
+      idleDisconnectSec: 300,
       logLevel: "info",
       spotifyLavaSrcEnabled: false,
       spotifyClientId: "",
@@ -332,16 +334,28 @@ test("StandaloneWebServer enforces session token auth, masks secrets, saves conf
     const cfgJson = (await cfgRes.json()) as Record<string, unknown>;
     assert.equal(cfgJson.hasDiscordToken, true);
     assert.equal("discordToken" in cfgJson, false);
+    assert.equal(cfgJson.emptyChannelDisconnectSec, 60);
+    assert.equal(cfgJson.idleDisconnectSec, 300);
 
-    // Authenticated POST /api/config saves settings
+    // Authenticated POST /api/config saves settings (including 0 auto-leave disable values)
     const saveRes = await fetch(`${base}/api/config`, {
       method: "POST",
       headers: { "X-Muzak-Token": token, "Content-Type": "application/json" },
-      body: JSON.stringify({ discordToken: "tok", discordClientId: "cid" }),
+      body: JSON.stringify({
+        discordToken: "tok",
+        discordClientId: "cid",
+        emptyChannelDisconnectSec: 0,
+        idleDisconnectSec: 120,
+      }),
     });
     assert.equal(saveRes.status, 200);
     await saveRes.body?.cancel();
-    assert.deepEqual(savedPayload, { discordToken: "tok", discordClientId: "cid" });
+    assert.deepEqual(savedPayload, {
+      discordToken: "tok",
+      discordClientId: "cid",
+      emptyChannelDisconnectSec: 0,
+      idleDisconnectSec: 120,
+    });
 
     // Control action works
     const ctrlRes = await fetch(`${base}/api/control`, {

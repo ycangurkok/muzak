@@ -209,15 +209,21 @@ test("loadConfig validates required env vars and parses defaults", () => {
   assert.equal(cfg.lavalink.port, 2444);
   assert.equal(cfg.prefixCommandsEnabled, true);
   assert.equal(cfg.commandPrefix, "!");
+  assert.equal(cfg.emptyChannelDisconnectMs, 60_000);
+  assert.equal(cfg.idleDisconnectMs, 300_000);
   assert.equal(cfg.potProvider.url, null);
   assert.equal(cfg.potProvider.refreshIntervalMs, 1_800_000);
 
   const cfgWithPot = loadConfig({
     DISCORD_TOKEN: "tok",
     DISCORD_CLIENT_ID: "cid",
+    EMPTY_CHANNEL_DISCONNECT_MS: "0",
+    IDLE_DISCONNECT_MS: "0",
     POT_PROVIDER_URL: "http://pot-provider:4416/",
     POT_REFRESH_INTERVAL_MS: "900000",
   });
+  assert.equal(cfgWithPot.emptyChannelDisconnectMs, 0);
+  assert.equal(cfgWithPot.idleDisconnectMs, 0);
   assert.equal(cfgWithPot.potProvider.url, "http://pot-provider:4416");
   assert.equal(cfgWithPot.potProvider.refreshIntervalMs, 900_000);
 });

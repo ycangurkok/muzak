@@ -367,9 +367,6 @@ export class LavalinkPlayerManagerAdapter implements PlayerManagerAdapter {
           autoReconnect: false,
           destroyPlayer: true,
         },
-        onEmptyQueue: {
-          destroyAfterMs: config.idleDisconnectMs,
-        },
       },
       queueOptions: {
         maxPreviousTracks: 50,

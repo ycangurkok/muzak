@@ -3,6 +3,7 @@ import type { VoicePacket } from "lavalink-client";
 import { loadConfig } from "./config.js";
 import { MuzakDatabase } from "./db/database.js";
 import { HistoryRepository } from "./db/historyRepository.js";
+import { AutoLeaveManager } from "./discord/autoLeaveManager.js";
 import { registerSlashCommands } from "./discord/commands/index.js";
 import { handleInteraction } from "./discord/interactions.js";
 import { PlayerCardManager, toCardMessageHandle } from "./discord/playerCardManager.js";
@@ -72,14 +73,17 @@ async function main(): Promise<void> {
     logger,
   });
 
+  let autoLeaveManager: AutoLeaveManager | null = null;
+
   const musicService = new MusicService({
     players: lavalinkAdapter,
     history: historyRepo,
     trackCache,
     logger,
     spotifyLavaSrcEnabled: config.spotify.lavaSrcEnabled,
-    onPlaybackStateChange: () => {
+    onPlaybackStateChange: (guildId) => {
       presenceManager.scheduleSync();
+      autoLeaveManager?.evaluateGuild(guildId);
     },
   });
 
@@ -102,6 +106,55 @@ async function main(): Promise<void> {
     logger,
   });
 
+  autoLeaveManager = new AutoLeaveManager({
+    emptyChannelDisconnectMs: config.emptyChannelDisconnectMs,
+    idleDisconnectMs: config.idleDisconnectMs,
+    getPlayerSnapshot: (guildId) => {
+      const player = lavalinkAdapter.getPlayer(guildId);
+      if (!player) return null;
+      return {
+        guildId: player.guildId,
+        connected: player.connected,
+        voiceChannelId: player.voiceChannelId,
+        playing: player.playing,
+        paused: player.paused,
+        hasCurrentTrack: player.currentTrack !== null,
+        upcomingCount: player.upcomingTracks.length,
+      };
+    },
+    getHumanListenerCount: (guildId, voiceChannelId) => {
+      const guild = client.guilds.cache.get(guildId);
+      if (!guild) return null;
+      let count = 0;
+      for (const vs of guild.voiceStates.cache.values()) {
+        if (vs.channelId !== voiceChannelId) continue;
+        if (vs.id === client.user?.id) continue;
+        if (vs.member?.user?.bot) continue;
+        count++;
+      }
+      return count;
+    },
+    disconnectGuild: async (guildId, reason) => {
+      const player = lavalinkAdapter.getPlayer(guildId);
+      if (!player) return;
+      const description =
+        reason === "empty_channel"
+          ? "Everyone left the voice channel."
+          : "Disconnected due to inactivity.";
+      await playerCardManager.onPlayerEnded(guildId, "Auto-Disconnected", description);
+      await player.destroy();
+      presenceManager.scheduleSync();
+    },
+    logger,
+  });
+
+  client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+    const guildId = newState.guild?.id ?? oldState.guild?.id;
+    if (guildId) {
+      autoLeaveManager?.evaluateGuild(guildId);
+    }
+  });
+
   // Forward raw voice gateway events to Lavalink (required for voice connection handshake)
   client.on(Events.Raw, (packet: { t?: string | null; op?: number }) => {
     if (packet?.t && packet.t !== "PRESENCE_UPDATE") {
@@ -116,6 +169,7 @@ async function main(): Promise<void> {
     const normalized = lavalinkTrackToMusicTrack(track);
     musicService.recordTrackStarted(player.guildId, normalized);
     presenceManager.scheduleSync();
+    autoLeaveManager?.evaluateGuild(player.guildId);
     void playerCardManager.onTrackStart(player.guildId, normalized, player.textChannelId ?? null);
     logger.debug("Track started", {
       guildId: player.guildId,
@@ -130,15 +184,18 @@ async function main(): Promise<void> {
 
   lavalinkAdapter.manager.on("queueEnd", (player) => {
     presenceManager.scheduleSync();
+    autoLeaveManager?.evaluateGuild(player.guildId);
     void playerCardManager.onQueueEnd(player.guildId);
   });
 
-  lavalinkAdapter.manager.on("playerClientUpdate", () => {
+  lavalinkAdapter.manager.on("playerClientUpdate", (player) => {
     presenceManager.scheduleSync();
+    autoLeaveManager?.evaluateGuild(player.guildId);
   });
 
   lavalinkAdapter.manager.on("playerDisconnect", (player) => {
     presenceManager.scheduleSync();
+    autoLeaveManager?.clearGuild(player.guildId);
     void playerCardManager.onPlayerEnded(
       player.guildId,
       "Disconnected",
@@ -148,6 +205,7 @@ async function main(): Promise<void> {
 
   lavalinkAdapter.manager.on("playerDestroy", (player) => {
     presenceManager.scheduleSync();
+    autoLeaveManager?.clearGuild(player.guildId);
     void playerCardManager.onPlayerEnded(
       player.guildId,
       "Playback Ended",
@@ -239,6 +297,7 @@ async function main(): Promise<void> {
     try {
       potTokenManager?.dispose();
       presenceManager.dispose();
+      autoLeaveManager?.dispose();
       await client.destroy();
       database.close();
     } catch (error) {

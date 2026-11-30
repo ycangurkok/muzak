@@ -111,6 +111,24 @@ deno task dev
 └── tests/                        # Unit & integration test suite
 ```
 
+## Acknowledgements
+
+This project is proudly **~95% vibe-coded** and **100% AI-enabled**. An unreasonable number of tokens were sacrificed to turn *"hey, let's make a quick Groovy replacement"* into a full-blown, multi-platform, self-contained executable pipeline with automated PO token refreshing, remote YouTube cipher solving, and a local web dashboard.
+
+No actual human sleep schedules were harmed—mostly because the AI doesn't sleep and the human mostly just typed *"looks good, ship it"*.
+
 ## Credits
 
 Built collaboratively by [@ycangurkok](https://github.com/ycangurkok) and **Antigravity** (Google DeepMind).
+
+Muzak stands on the shoulders of these awesome open-source projects:
+
+- **[discord.js](https://github.com/discordjs/discord.js)** — Discord API library powering slash commands, embeds, buttons, and voice state
+- **[Lavalink](https://github.com/lavalink-devs/Lavalink)** — Standalone audio sending node handling 48kHz Opus streaming and filters
+- **[lavalink-client](https://github.com/Tomato6966/lavalink-client)** — TypeScript Lavalink v4 client and queue/player manager
+- **[youtube-source](https://github.com/lavalink-devs/youtube-source)** — Lavalink YouTube plugin keeping InnerTube playback alive
+- **[LavaSrc](https://github.com/topi314/LavaSrc)** — Multi-source Lavalink plugin for Spotify metadata & playback integration
+- **[yt-cipher](https://github.com/kikkia/yt-cipher)** & **[yt-dlp/ejs](https://github.com/yt-dlp/ejs)** — Remote YouTube signature/nsig cipher solver
+- **[bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider)** — Automated Proof-of-Origin (`poToken`) generator
+- **[Node.js](https://nodejs.org/)**, **[TypeScript](https://www.typescriptlang.org/)**, **[Deno](https://deno.com/)**, & **[Eclipse Temurin (OpenJDK)](https://adoptium.net/)** — Core runtimes, embedded `node:sqlite`, `deno compile`, and `jlink` JRE packaging
+- **[AppImage](https://appimage.org/)** & **[Inno Setup](https://jrsoftware.org/isinfo.php)** — Single-file Linux executables and per-user Windows installers

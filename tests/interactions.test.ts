@@ -17,6 +17,7 @@ import {
 } from "../src/music/lavalinkAdapter.js";
 import { MusicService } from "../src/music/musicService.js";
 import type { YouTubeSuggestFetcher } from "../src/music/autocomplete.js";
+import type { LyricsProvider } from "../src/music/lyrics.js";
 import { TrackCache } from "../src/music/trackCache.js";
 import type {
   AutocompleteChoice,
@@ -53,11 +54,17 @@ function makeTrack(id: string, requester: TrackRequesterInfo): MusicTrack {
   };
 }
 
-function createInMemoryMusicService(options: { youtubeSuggest?: YouTubeSuggestFetcher } = {}) {
+function createInMemoryMusicService(
+  options: { youtubeSuggest?: YouTubeSuggestFetcher; lyrics?: LyricsProvider } = {},
+) {
   const db = new MuzakDatabase(":memory:");
   const history = new HistoryRepository(db.db);
   const trackCache = new TrackCache(300_000, 50);
   const youtubeSuggest = options.youtubeSuggest ?? { suggest: async () => [] };
+  const lyrics: LyricsProvider = options.lyrics ?? {
+    lookupTrack: async () => null,
+    lookupQuery: async () => null,
+  };
 
   let service!: MusicService;
 
@@ -221,6 +228,7 @@ function createInMemoryMusicService(options: { youtubeSuggest?: YouTubeSuggestFe
     history,
     trackCache,
     youtubeSuggest,
+    lyrics,
     logger: silentLogger,
   });
 
@@ -1248,6 +1256,187 @@ test("handleInteraction routes /play and /playnext autocomplete across SQLite hi
       throw err;
     });
     await handleInteraction(expiredCase.interaction, service, silentLogger);
+  } finally {
+    db.close();
+  }
+});
+
+test("handleInteraction and handlePrefixMessage support /lyrics, pagination buttons, explicit queries, and error handling", async () => {
+  const longBody = Array.from(
+    { length: 24 },
+    (_, i) => `[Verse ${i + 1}]\nLine one for verse ${i + 1}\nLine two for verse ${i + 1}\nLine three for verse ${i + 1}`,
+  ).join("\n\n");
+
+  const { db, service } = createInMemoryMusicService({
+    lyrics: {
+      lookupTrack: async ({ title }) => {
+        if (title.includes("Missing")) return null;
+        return {
+          trackName: "Passenger",
+          artistName: "Deftones",
+          albumName: "White Pony",
+          lyrics: longBody,
+          instrumental: false,
+          source: "lrclib",
+        };
+      },
+      lookupQuery: async (q) => {
+        if (q.toLowerCase() === "nothing") return null;
+        return {
+          trackName: "Orion",
+          artistName: "Metallica",
+          albumName: "Master of Puppets",
+          lyrics: "",
+          instrumental: true,
+          source: "lrclib",
+        };
+      },
+    },
+  });
+
+  try {
+    const slashReplies: Array<{
+      deferredEphemeral?: boolean;
+      embeds: Array<{ toJSON(): Record<string, unknown> }>;
+      components: Array<{ toJSON(): { components: Array<{ custom_id?: string; disabled?: boolean }> } }>;
+    }> = [];
+
+    const makeLyricsSlash = (query?: string): Interaction => {
+      let deferred = false;
+      let deferredEphemeral = false;
+      return {
+        guildId: "g1",
+        channelId: "tc1",
+        commandName: "lyrics",
+        user: { id: "u1", tag: "Alice#0001" },
+        member: { voice: { channelId: "vc1" } },
+        options: {
+          getString: (name: string) => (name === "query" ? query ?? null : null),
+          getUser: () => null,
+          getInteger: () => null,
+          getBoolean: () => null,
+        },
+        get deferred() { return deferred; },
+        replied: false,
+        isAutocomplete: () => false,
+        isChatInputCommand: () => true,
+        isButton: () => false,
+        isStringSelectMenu: () => false,
+        isRepliable: () => true,
+        deferReply: async (opts?: { ephemeral?: boolean }) => {
+          deferred = true;
+          deferredEphemeral = Boolean(opts?.ephemeral);
+        },
+        reply: async (payload: {
+          embeds: Array<{ toJSON(): Record<string, unknown> }>;
+          components?: Array<{ toJSON(): { components: Array<{ custom_id?: string; disabled?: boolean }> } }>;
+        }) => {
+          slashReplies.push({
+            deferredEphemeral,
+            embeds: payload.embeds,
+            components: payload.components ?? [],
+          });
+        },
+        editReply: async (payload: {
+          embeds: Array<{ toJSON(): Record<string, unknown> }>;
+          components?: Array<{ toJSON(): { components: Array<{ custom_id?: string; disabled?: boolean }> } }>;
+        }) => {
+          slashReplies.push({
+            deferredEphemeral,
+            embeds: payload.embeds,
+            components: payload.components ?? [],
+          });
+        },
+        followUp: async () => {},
+      } as unknown as Interaction;
+    };
+
+    // 1. Calling /lyrics when nothing is playing errors cleanly
+    await handleInteraction(makeLyricsSlash(), service, silentLogger);
+    assert.equal(slashReplies.at(-1)?.deferredEphemeral, true);
+    assert.ok(String(slashReplies.at(-1)?.embeds[0]?.toJSON().description).includes("Nothing is currently playing"));
+
+    // 2. Explicit query works even without an active player
+    await handleInteraction(makeLyricsSlash("orion"), service, silentLogger);
+    assert.equal(slashReplies.at(-1)?.deferredEphemeral, true);
+    assert.equal(slashReplies.at(-1)?.embeds[0]?.toJSON().title, "🎤 Orion");
+    assert.equal(slashReplies.at(-1)?.components.length, 0);
+
+    // 3. Start playback -> /lyrics uses current track and supports Next page button
+    await service.play({
+      guildId: "g1",
+      voiceChannelId: "vc1",
+      textChannelId: "tc1",
+      query: "https://www.youtube.com/watch?v=passenger1",
+      requester: { id: "u1", tag: "Alice#0001" },
+    });
+
+    await handleInteraction(makeLyricsSlash(), service, silentLogger);
+    const page1 = slashReplies.at(-1)!;
+    assert.equal(page1.deferredEphemeral, true);
+    assert.equal(page1.embeds[0]?.toJSON().title, "🎤 Passenger");
+    assert.ok(String(page1.embeds[0]?.toJSON().description).includes("[Verse 1]"));
+    const nextCustomId = page1.components[0]?.toJSON().components[2]?.custom_id!;
+    assert.ok(nextCustomId?.startsWith(BUTTON_IDS.lyricsPagePrefix));
+
+    let deferUpdateCalled = 0;
+    await handleInteraction(
+      {
+        guildId: "g1",
+        channelId: "tc1",
+        customId: nextCustomId,
+        user: { id: "u1", tag: "Alice#0001" },
+        member: { voice: null },
+        deferred: false,
+        replied: false,
+        isAutocomplete: () => false,
+        isChatInputCommand: () => false,
+        isButton: () => true,
+        isStringSelectMenu: () => false,
+        isRepliable: () => true,
+        deferUpdate: async () => { deferUpdateCalled++; },
+        editReply: async (payload: {
+          embeds: Array<{ toJSON(): Record<string, unknown> }>;
+          components?: Array<{ toJSON(): { components: Array<{ custom_id?: string; disabled?: boolean }> } }>;
+        }) => {
+          slashReplies.push({
+            embeds: payload.embeds,
+            components: payload.components ?? [],
+          });
+        },
+      } as unknown as Interaction,
+      service,
+      silentLogger,
+    );
+    assert.equal(deferUpdateCalled, 1);
+    const page2 = slashReplies.at(-1)!;
+    const page2Footer = (page2.embeds[0]?.toJSON().footer as { text?: string } | undefined)?.text ?? "";
+    assert.ok(page2Footer.includes("Page 2/"));
+
+    // 4. Prefix !lyrics works cleanly
+    const prefixReplies: Array<{ embeds: Array<{ toJSON(): Record<string, unknown> }> }> = [];
+    await handlePrefixMessage(
+      {
+        guildId: "g1",
+        channelId: "tc1",
+        content: "!ly orion",
+        author: { id: "u1", tag: "Alice#0001", bot: false },
+        member: { voice: { channelId: "vc1" } },
+        reply: async (payload: { embeds: Array<{ toJSON(): Record<string, unknown> }> }) => {
+          prefixReplies.push(payload);
+          return null;
+        },
+        channel: { send: async () => null },
+      } as unknown as Message,
+      "!",
+      service,
+      silentLogger,
+    );
+    assert.equal(prefixReplies.at(-1)?.embeds[0]?.toJSON().title, "🎤 Orion");
+
+    // 5. Missing lyrics returns LYRICS_NOT_FOUND error embed
+    await handleInteraction(makeLyricsSlash("nothing"), service, silentLogger);
+    assert.ok(String(slashReplies.at(-1)?.embeds[0]?.toJSON().description).includes("No lyrics found"));
   } finally {
     db.close();
   }

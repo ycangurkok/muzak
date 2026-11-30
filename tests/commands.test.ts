@@ -9,6 +9,8 @@ import {
   buildHistorySelectRow,
   buildJumpEmbed,
   buildLoopEmbed,
+  buildLyricsPage,
+  buildLyricsPaginationRow,
   buildMoveEmbed,
   buildPauseEmbed,
   buildPlayerControlsRow,
@@ -54,6 +56,7 @@ test("Slash command registry exposes all commands with valid JSON", () => {
     "jump",
     "leave",
     "loop",
+    "lyrics",
     "move",
     "nowplaying",
     "pause",
@@ -285,6 +288,63 @@ test("formatDuration and embed builders produce clean Discord payloads", () => {
   assert.equal(searchRowJson.components[0]?.options?.[0]?.label, "1. Result 1");
   assert.equal(searchRowJson.components[0]?.options?.[0]?.value, "s1_test:0");
   assert.equal(searchRowJson.components[0]?.options?.[4]?.value, "s1_test:4");
+
+  // Lyrics embed builders: 1-page, multi-page pagination & clamping, instrumental
+  const shortLyrics = buildLyricsPage({
+    trackName: "Passenger",
+    artistName: "Deftones",
+    albumName: "White Pony",
+    lyrics: "Here I lay still and breathless",
+    instrumental: false,
+    source: "lrclib",
+    sourceTrack: sampleTrack,
+  });
+  assert.equal(shortLyrics.page, 1);
+  assert.equal(shortLyrics.totalPages, 1);
+  assert.equal(shortLyrics.embed.toJSON().title, "🎤 Passenger");
+  assert.equal(buildLyricsPaginationRow("ly1", 1, 1), null);
+
+  const longLyricsText = Array.from(
+    { length: 25 },
+    (_, i) => `[Verse ${i + 1}]\n${"La la la la la la la la la\n".repeat(4).trim()}`,
+  ).join("\n\n");
+  const multiLyrics = buildLyricsPage(
+    {
+      trackName: "Long Song",
+      artistName: "Band",
+      albumName: null,
+      lyrics: longLyricsText,
+      instrumental: false,
+      source: "lrclib",
+      sourceTrack: null,
+    },
+    99,
+  );
+  assert.ok(multiLyrics.totalPages >= 2);
+  assert.equal(multiLyrics.page, multiLyrics.totalPages);
+  assert.ok(multiLyrics.embed.toJSON().footer?.text.includes(`Page ${multiLyrics.page}/${multiLyrics.totalPages}`));
+
+  const lyricsRow = buildLyricsPaginationRow("ly_abc", multiLyrics.page, multiLyrics.totalPages)!.toJSON() as {
+    components: Array<{ custom_id?: string; disabled?: boolean }>;
+  };
+  assert.equal(
+    lyricsRow.components[0]?.custom_id,
+    `${BUTTON_IDS.lyricsPagePrefix}ly_abc:${multiLyrics.page - 1}`,
+  );
+  assert.equal(lyricsRow.components[0]?.disabled, false);
+  assert.equal(lyricsRow.components[2]?.disabled, true);
+
+  const instrumentalPage = buildLyricsPage({
+    trackName: "Orion",
+    artistName: "Metallica",
+    albumName: "Master of Puppets",
+    lyrics: "",
+    instrumental: true,
+    source: "lrclib",
+    sourceTrack: null,
+  });
+  assert.equal(instrumentalPage.totalPages, 1);
+  assert.ok(instrumentalPage.embed.toJSON().description?.includes("Instrumental track"));
 });
 
 test("loadConfig validates required env vars and parses defaults", () => {

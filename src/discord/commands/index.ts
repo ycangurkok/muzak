@@ -15,6 +15,7 @@ import { historyCommand } from "./history.js";
 import { jumpCommand } from "./jump.js";
 import { leaveCommand } from "./leave.js";
 import { loopCommand } from "./loop.js";
+import { lyricsCommand } from "./lyrics.js";
 import { moveCommand } from "./move.js";
 import { nowplayingCommand } from "./nowplaying.js";
 import { pauseCommand } from "./pause.js";
@@ -60,6 +61,7 @@ export const ALL_COMMANDS: SlashCommand[] = [
   nowplayingCommand,
   queueCommand,
   historyCommand,
+  lyricsCommand,
   leaveCommand,
 ];
 

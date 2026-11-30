@@ -14,6 +14,8 @@ import {
   buildErrorEmbed,
   buildFinishedEmbed,
   buildLoopEmbed,
+  buildLyricsPage,
+  buildLyricsPaginationRow,
   buildNowPlayingEmbed,
   buildPlayerControlsRow,
   buildPlayResultEmbed,
@@ -70,6 +72,30 @@ async function handleButtonInteraction(
     const snapshot = music.getQueue(guildId);
     const { embed, page, totalPages } = buildQueuePage(snapshot, targetPage);
     const row = buildQueuePaginationRow(page, totalPages);
+    await interaction.editReply({
+      embeds: [embed],
+      components: row ? [row] : [],
+    });
+    return;
+  }
+
+  if (interaction.customId.startsWith(BUTTON_IDS.lyricsPagePrefix)) {
+    const suffix = interaction.customId.slice(BUTTON_IDS.lyricsPagePrefix.length);
+    const colonIdx = suffix.lastIndexOf(":");
+    const lyricsId = colonIdx > 0 ? suffix.slice(0, colonIdx) : "";
+    const pageStr = colonIdx > 0 ? suffix.slice(colonIdx + 1) : "";
+    const targetPage = Number.parseInt(pageStr, 10) || 1;
+
+    await interaction.deferUpdate();
+    onDeferredUpdate();
+
+    if (!lyricsId) {
+      throw new MusicError("LYRICS_EXPIRED", "These lyrics have expired. Run `/lyrics` again.");
+    }
+
+    const result = music.getLyricsSession(guildId, lyricsId);
+    const { embed, page, totalPages } = buildLyricsPage(result, targetPage);
+    const row = buildLyricsPaginationRow(lyricsId, page, totalPages);
     await interaction.editReply({
       embeds: [embed],
       components: row ? [row] : [],

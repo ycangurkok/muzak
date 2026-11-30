@@ -15,6 +15,9 @@ import {
   type LoopMode,
   type LoopRequest,
   type LoopResult,
+  type LyricsRequest,
+  type LyricsResult,
+  type LyricsSessionResult,
   type MoveRequest,
   type MoveResult,
   type MusicTrack,
@@ -56,6 +59,10 @@ import {
   pickAutoplayTracks,
 } from "./autoplay.js";
 import {
+  LrclibClient,
+  type LyricsProvider,
+} from "./lyrics.js";
+import {
   parseSpotifyUrl,
   resolveSpotifyTrackWithSearch,
   SpotifyMetadataResolver,
@@ -73,17 +80,27 @@ export interface MusicServiceDeps {
   logger: Logger;
   spotify?: SpotifyMetadataResolver;
   youtubeSuggest?: YouTubeSuggestFetcher;
+  lyrics?: LyricsProvider;
   spotifyLavaSrcEnabled?: boolean;
   searchSessionTtlMs?: number;
+  lyricsSessionTtlMs?: number;
   onPlaybackStateChange?: (guildId: string) => void;
 }
 
 const DEFAULT_SEARCH_SESSION_TTL_MS = 300_000;
 const MAX_SEARCH_SESSIONS = 200;
+const DEFAULT_LYRICS_SESSION_TTL_MS = 600_000;
+const MAX_LYRICS_SESSIONS = 100;
 
 interface SearchSessionEntry {
   guildId: string;
   tracks: MusicTrack[];
+  expiresAt: number;
+}
+
+interface LyricsSessionEntry {
+  guildId: string;
+  result: LyricsResult;
   expiresAt: number;
 }
 
@@ -94,8 +111,10 @@ export class MusicService {
   private readonly logger: Logger;
   private readonly spotify: SpotifyMetadataResolver;
   private readonly youtubeSuggest: YouTubeSuggestFetcher;
+  private readonly lyrics: LyricsProvider;
   private readonly spotifyLavaSrcEnabled: boolean;
   private readonly searchSessionTtlMs: number;
+  private readonly lyricsSessionTtlMs: number;
   private readonly onPlaybackStateChange?: (guildId: string) => void;
   /** Per-guild SQLite row ID cursor when walking backward through persisted history via /prev */
   private readonly dbHistoryCursor = new Map<string, number>();
@@ -103,9 +122,12 @@ export class MusicService {
   private readonly guildLocks = new Map<string, Promise<void>>();
   /** In-memory search sessions backing /search pick menus */
   private readonly searchSessions = new Map<string, SearchSessionEntry>();
+  /** In-memory lyrics sessions backing /lyrics pagination buttons */
+  private readonly lyricsSessions = new Map<string, LyricsSessionEntry>();
   /** Per-guild Autoplay / Radio toggle */
   private readonly autoplayEnabled = new Set<string>();
   private searchSessionCounter = 0;
+  private lyricsSessionCounter = 0;
 
   constructor(deps: MusicServiceDeps) {
     this.players = deps.players;
@@ -114,8 +136,10 @@ export class MusicService {
     this.logger = deps.logger;
     this.spotify = deps.spotify ?? new SpotifyMetadataResolver();
     this.youtubeSuggest = deps.youtubeSuggest ?? new YouTubeSuggestClient({ logger: deps.logger });
+    this.lyrics = deps.lyrics ?? new LrclibClient({ logger: deps.logger });
     this.spotifyLavaSrcEnabled = deps.spotifyLavaSrcEnabled ?? false;
     this.searchSessionTtlMs = Math.max(0, deps.searchSessionTtlMs ?? DEFAULT_SEARCH_SESSION_TTL_MS);
+    this.lyricsSessionTtlMs = Math.max(0, deps.lyricsSessionTtlMs ?? DEFAULT_LYRICS_SESSION_TTL_MS);
     this.onPlaybackStateChange = deps.onPlaybackStateChange;
   }
 
@@ -756,6 +780,64 @@ export class MusicService {
     });
   }
 
+  async getLyrics(req: LyricsRequest): Promise<LyricsSessionResult> {
+    const trimmed = req.query?.trim() ?? "";
+
+    let match: Omit<LyricsResult, "sourceTrack"> | null;
+    let sourceTrack: MusicTrack | null = null;
+
+    if (trimmed) {
+      match = await this.lyrics.lookupQuery(trimmed);
+      if (!match) {
+        throw new MusicError("LYRICS_NOT_FOUND", `No lyrics found for "${trimmed}".`);
+      }
+    } else {
+      const player = this.players.getPlayer(req.guildId);
+      const current = player?.currentTrack ?? null;
+      if (!current) {
+        throw new MusicError(
+          "NOTHING_PLAYING",
+          "Nothing is currently playing. Play a track or pass a `query` to `/lyrics`.",
+        );
+      }
+      sourceTrack = current;
+      match = await this.lyrics.lookupTrack({
+        title: current.title,
+        author: current.author,
+        durationMs: current.isStream ? undefined : current.durationMs,
+      });
+      if (!match) {
+        throw new MusicError("LYRICS_NOT_FOUND", `No lyrics found for "${current.title}".`);
+      }
+    }
+
+    const now = Date.now();
+    this.pruneLyricsSessions(now);
+
+    const lyricsId = `ly${++this.lyricsSessionCounter}_${now.toString(36)}`;
+    const result: LyricsResult = {
+      ...match,
+      sourceTrack,
+    };
+
+    this.lyricsSessions.set(lyricsId, {
+      guildId: req.guildId,
+      result,
+      expiresAt: now + this.lyricsSessionTtlMs,
+    });
+
+    return { lyricsId, result };
+  }
+
+  getLyricsSession(guildId: string, lyricsId: string): LyricsResult {
+    this.pruneLyricsSessions(Date.now());
+    const entry = this.lyricsSessions.get(lyricsId);
+    if (!entry || entry.guildId !== guildId) {
+      throw new MusicError("LYRICS_EXPIRED", "These lyrics have expired. Run `/lyrics` again.");
+    }
+    return entry.result;
+  }
+
   async searchTracks(req: SearchTracksRequest): Promise<SearchTracksResult> {
     const trimmedQuery = req.query.trim();
     if (!trimmedQuery) {
@@ -943,16 +1025,11 @@ export class MusicService {
   }
 
   private pruneSearchSessions(now: number): void {
-    for (const [id, entry] of this.searchSessions.entries()) {
-      if (entry.expiresAt <= now) {
-        this.searchSessions.delete(id);
-      }
-    }
-    while (this.searchSessions.size >= MAX_SEARCH_SESSIONS) {
-      const oldestKey = this.searchSessions.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.searchSessions.delete(oldestKey);
-    }
+    pruneTimedSessions(this.searchSessions, now, MAX_SEARCH_SESSIONS);
+  }
+
+  private pruneLyricsSessions(now: number): void {
+    pruneTimedSessions(this.lyricsSessions, now, MAX_LYRICS_SESSIONS);
   }
 
   private notifyStateChange(guildId: string): void {
@@ -1230,4 +1307,21 @@ function nextLoopMode(current: LoopMode): LoopMode {
   if (current === "off") return "single";
   if (current === "single") return "playlist";
   return "off";
+}
+
+function pruneTimedSessions<T extends { expiresAt: number }>(
+  map: Map<string, T>,
+  now: number,
+  maxEntries: number,
+): void {
+  for (const [id, entry] of map.entries()) {
+    if (entry.expiresAt <= now) {
+      map.delete(id);
+    }
+  }
+  while (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
 }

@@ -6,6 +6,7 @@ import {
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
 } from "discord.js";
+import { splitLyricsIntoPages } from "../music/lyrics.js";
 import type {
   AutoplayResult,
   ClearResult,
@@ -13,6 +14,7 @@ import type {
   JumpResult,
   LoopMode,
   LoopResult,
+  LyricsResult,
   MoveResult,
   MusicTrack,
   PauseResult,
@@ -46,6 +48,8 @@ export const BUTTON_IDS = {
   cycleLoop: "muzak:cycle_loop",
   queuePagePrefix: "muzak:queue_page:",
   queuePageInfo: "muzak:queue_page_info",
+  lyricsPagePrefix: "muzak:lyrics_page:",
+  lyricsPageInfo: "muzak:lyrics_page_info",
 } as const;
 
 export const SELECT_IDS = {
@@ -637,7 +641,10 @@ export function buildQueuePage(snapshot: QueueSnapshot, requestedPage = 1): Queu
   return { embed, page, totalPages };
 }
 
-export function buildQueuePaginationRow(
+function buildPaginationButtons(
+  prevCustomId: string,
+  infoCustomId: string,
+  nextCustomId: string,
   page: number,
   totalPages: number,
 ): ActionRowBuilder<ButtonBuilder> | null {
@@ -645,22 +652,97 @@ export function buildQueuePaginationRow(
 
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
-      .setCustomId(`${BUTTON_IDS.queuePagePrefix}${Math.max(1, page - 1)}`)
+      .setCustomId(prevCustomId)
       .setLabel("Prev")
       .setEmoji("◀️")
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(page <= 1),
     new ButtonBuilder()
-      .setCustomId(BUTTON_IDS.queuePageInfo)
+      .setCustomId(infoCustomId)
       .setLabel(`Page ${page} / ${totalPages}`)
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(true),
     new ButtonBuilder()
-      .setCustomId(`${BUTTON_IDS.queuePagePrefix}${Math.min(totalPages, page + 1)}`)
+      .setCustomId(nextCustomId)
       .setLabel("Next")
       .setEmoji("▶️")
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(page >= totalPages),
+  );
+}
+
+export function buildQueuePaginationRow(
+  page: number,
+  totalPages: number,
+): ActionRowBuilder<ButtonBuilder> | null {
+  return buildPaginationButtons(
+    `${BUTTON_IDS.queuePagePrefix}${Math.max(1, page - 1)}`,
+    BUTTON_IDS.queuePageInfo,
+    `${BUTTON_IDS.queuePagePrefix}${Math.min(totalPages, page + 1)}`,
+    page,
+    totalPages,
+  );
+}
+
+export interface LyricsPageResult {
+  embed: EmbedBuilder;
+  page: number;
+  totalPages: number;
+}
+
+export function buildLyricsPage(result: LyricsResult, requestedPage = 1): LyricsPageResult {
+  const headerParts = [`**${result.artistName}**`];
+  if (result.albumName) {
+    headerParts.push(`*${result.albumName}*`);
+  }
+  if (result.sourceTrack?.uri) {
+    headerParts.push(`[Source](${result.sourceTrack.uri})`);
+  }
+  const header = headerParts.join(" • ");
+
+  const buildBase = () => {
+    const embed = new EmbedBuilder()
+      .setColor(COLORS.primary)
+      .setTitle(`🎤 ${truncate(result.trackName, 250)}`);
+    if (result.sourceTrack?.artworkUrl) {
+      embed.setThumbnail(result.sourceTrack.artworkUrl);
+    }
+    return embed;
+  };
+
+  if (result.instrumental) {
+    const embed = buildBase()
+      .setDescription(`${header}\n\n*(Instrumental track — no lyrics)*`)
+      .setFooter({ text: "Lyrics via LRCLIB" });
+    return { embed, page: 1, totalPages: 1 };
+  }
+
+  const pages = splitLyricsIntoPages(result.lyrics, 1_800);
+  const totalPages = Math.max(1, pages.length);
+  const rawPage = Number.isFinite(requestedPage) ? Math.floor(requestedPage) : 1;
+  const page = Math.max(1, Math.min(totalPages, rawPage));
+  const body = pages[page - 1] ?? "";
+
+  const embed = buildBase()
+    .setDescription(truncate(`${header}\n\n${body}`, 4_096))
+    .setFooter({
+      text: totalPages > 1 ? `Page ${page}/${totalPages} • Lyrics via LRCLIB` : "Lyrics via LRCLIB",
+    });
+
+  return { embed, page, totalPages };
+}
+
+export function buildLyricsPaginationRow(
+  lyricsId: string,
+  page: number,
+  totalPages: number,
+): ActionRowBuilder<ButtonBuilder> | null {
+  return buildPaginationButtons(
+    `${BUTTON_IDS.lyricsPagePrefix}${lyricsId}:${Math.max(1, page - 1)}`,
+    BUTTON_IDS.lyricsPageInfo,
+    `${BUTTON_IDS.lyricsPagePrefix}${lyricsId}:${Math.min(totalPages, page + 1)}`,
+    page,
+    totalPages,
   );
 }
 

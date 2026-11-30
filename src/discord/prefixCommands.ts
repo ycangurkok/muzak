@@ -11,6 +11,8 @@ import {
   buildInfoEmbed,
   buildJumpEmbed,
   buildLoopEmbed,
+  buildLyricsPage,
+  buildLyricsPaginationRow,
   buildMoveEmbed,
   buildNowPlayingEmbed,
   buildPauseEmbed,
@@ -552,6 +554,21 @@ export async function handlePrefixMessage(
         await sendReply(message, {
           embeds: [buildHistoryEmbed(entries)],
           components: entries.length > 0 ? [buildHistorySelectRow(entries)] : [],
+        });
+        break;
+      }
+
+      case "lyrics":
+      case "ly": {
+        const session = await music.getLyrics({
+          guildId,
+          query: parsed.args || undefined,
+        });
+        const { embed, page, totalPages } = buildLyricsPage(session.result, 1);
+        const row = buildLyricsPaginationRow(session.lyricsId, page, totalPages);
+        await sendReply(message, {
+          embeds: [embed],
+          components: row ? [row] : [],
         });
         break;
       }

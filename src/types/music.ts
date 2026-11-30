@@ -254,6 +254,27 @@ export interface AutocompleteChoice {
   value: string;
 }
 
+export interface LyricsRequest {
+  guildId: string;
+  query?: string;
+}
+
+export interface LyricsResult {
+  trackName: string;
+  artistName: string;
+  albumName: string | null;
+  lyrics: string;
+  instrumental: boolean;
+  source: "lrclib";
+  /** Present when fetched for the currently playing track */
+  sourceTrack: MusicTrack | null;
+}
+
+export interface LyricsSessionResult {
+  lyricsId: string;
+  result: LyricsResult;
+}
+
 export type MusicErrorCode =
   | "NOT_IN_VOICE"
   | "DIFFERENT_VOICE_CHANNEL"
@@ -269,6 +290,8 @@ export type MusicErrorCode =
   | "INVALID_POSITION"
   | "HISTORY_NOT_FOUND"
   | "SEARCH_EXPIRED"
+  | "LYRICS_NOT_FOUND"
+  | "LYRICS_EXPIRED"
   | "INVALID_QUERY"
   | "NO_RESULTS"
   | "SEARCH_FAILED"

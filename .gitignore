@@ -7,3 +7,6 @@ logs/
 *.db-shm
 *.db-wal
 deno.lock
+release-staging/
+release-artifacts/
+dist-release/

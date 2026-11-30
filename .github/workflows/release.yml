@@ -1,0 +1,164 @@
+name: Release Standalone Builds
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag / version (e.g. v0.2.0). Optional for dry-run builds."
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish artifacts to a GitHub Release (requires release_tag)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+  build:
+    name: Build Standalone (${{ matrix.name }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+          - name: win-x64
+            os: windows-latest
+            platform: win
+            arch: x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            RAW="${{ inputs.release_tag }}"
+          else
+            RAW="v$(node -p "require('./package.json').version")"
+          fi
+          CLEAN="${RAW#v}"
+          echo "tag=${RAW}" >> "$GITHUB_OUTPUT"
+          echo "version=${CLEAN}" >> "$GITHUB_OUTPUT"
+
+      - name: Install root dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Assemble self-contained bundle
+        run: node scripts/standalone/build-bundle.mjs --out release-staging/muzak --version "${{ steps.version.outputs.version }}"
+
+      - name: Smoke test assembled bundle
+        run: node scripts/standalone/smoke-test.mjs release-staging/muzak
+
+      - name: Package Linux (.AppImage + .tar.gz)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: bash scripts/standalone/package-linux.sh release-staging/muzak release-artifacts "${{ matrix.arch }}"
+
+      - name: Ensure Inno Setup (Windows)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Package Windows (Setup .exe + portable .zip)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: pwsh -File scripts/standalone/package-windows.ps1 -BundleDir release-staging\muzak -OutDir release-artifacts -Version "${{ steps.version.outputs.version }}"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: muzak-${{ matrix.name }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Checksums & GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          pattern: muzak-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist-release
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muzak-release-bundle
+          path: dist-release/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.release_tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          generate_release_notes: true
+          files: dist-release/*

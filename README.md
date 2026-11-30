@@ -28,7 +28,21 @@ A low-latency Discord music bot inspired by Groovy, built with **TypeScript**, *
 
 ---
 
-## Quick Start (Docker Compose — Recommended)
+## Quick Start (Standalone Click-and-Run — Zero Prerequisites)
+
+Pre-built, 100% self-contained releases (bundling Node 22, a minimal Java 21 JRE, Lavalink v4 + plugins, `yt-cipher`, and `pot-provider`) are published automatically on [GitHub Releases](https://github.com/ycangurkok/muzak/releases):
+
+- **Windows (`x64`):** Download and run **`Muzak-Setup-win-x64.exe`** (per-user installer, no admin prompt) or unzip **`muzak-win-x64.zip`** and double-click `Muzak.exe`.
+- **Linux Desktop (`x64` / `arm64`):** Download **`Muzak-linux-x86_64.AppImage`** (or `Muzak-linux-aarch64.AppImage`), run `chmod +x Muzak-*.AppImage`, and double-click or execute it.
+- **Headless Linux / Raspberry Pi 5 (`arm64`):** Download **`muzak-linux-arm64.tar.gz`**, extract, and run:
+  ```bash
+  ./muzak/muzak --headless
+  ```
+- On first launch, Muzak opens a local setup wizard & live status dashboard in your browser (`http://127.0.0.1:8787`, or an interactive terminal setup wizard on headless SSH) to enter your Discord Bot Token and Application ID. Config, SQLite history, and logs are saved in your OS user data folder (`~/.local/share/muzak` on Linux, `%APPDATA%\Muzak` on Windows; override anytime with `--data-dir <path>`).
+
+---
+
+## Quick Start (Docker Compose)
 
 1. **Create a Discord Bot** in the [Discord Developer Portal](https://discord.com/developers/applications):
    - Copy the **Bot Token** and **Application (Client) ID**.
@@ -67,13 +81,16 @@ deno task dev
 ## Project Layout
 
 ```text
-├── assets/muzak-icon.png         # Discord bot avatar icon (1024x1024 PNG)
+├── .github/workflows/release.yml # Multi-platform GitHub Actions standalone release pipeline
+├── assets/                       # muzak-icon.png (1024x1024) & multi-size muzak-icon.ico
 ├── docker-compose.yml            # yt-cipher + pot-provider + Lavalink v4 + Muzak bot containers
 ├── Dockerfile                    # Multi-stage Node.js 22 slim build
 ├── lavalink/application.yml      # Lavalink v4 + youtube-source + remoteCipher config
+├── scripts/standalone/           # Self-contained bundle builder, smoke test & OS packagers
 ├── src/
 │   ├── index.ts                  # Bot bootstrap, Lavalink wiring & shutdown
 │   ├── config.ts                 # Validated environment configuration
+│   ├── standalone/               # Standalone launcher, service supervisor, web UI & CLI wizard
 │   ├── db/
 │   │   ├── database.ts           # SQLite (WAL mode) + schema migrations
 │   │   └── historyRepository.ts  # Guild play history persistence

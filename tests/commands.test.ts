@@ -76,6 +76,15 @@ test("Slash command registry exposes all commands with valid JSON", () => {
     assert.equal(json.name, cmd.data.name);
     assert.ok(json.description.length > 0);
   }
+
+  const playJson = COMMAND_MAP.get("play")?.data.toJSON() as {
+    options?: Array<{ name: string; autocomplete?: boolean }>;
+  };
+  const playNextJson = COMMAND_MAP.get("playnext")?.data.toJSON() as {
+    options?: Array<{ name: string; autocomplete?: boolean }>;
+  };
+  assert.equal(playJson.options?.find((o) => o.name === "query")?.autocomplete, true);
+  assert.equal(playNextJson.options?.find((o) => o.name === "query")?.autocomplete, true);
 });
 
 test("parsePrefixMessage parses commands and arguments cleanly", () => {

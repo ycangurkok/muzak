@@ -2,6 +2,7 @@ import type { HistoryRepository } from "../db/historyRepository.js";
 import type { Logger } from "../utils/logger.js";
 import {
   MusicError,
+  type AutocompleteChoice,
   type AutoplayRequest,
   type AutoplayResult,
   type ClearResult,
@@ -39,6 +40,16 @@ import {
   type VoiceActionRequest,
 } from "../types/music.js";
 import {
+  buildPlayAutocompleteChoices,
+  DEFAULT_AUTOCOMPLETE_LIMIT,
+  isUrlLikeQuery,
+  MAX_DISCORD_CHOICES,
+  MAX_HISTORY_CHOICES_WHEN_TYPING,
+  MIN_YOUTUBE_SUGGEST_QUERY_LENGTH,
+  YouTubeSuggestClient,
+  type YouTubeSuggestFetcher,
+} from "./autocomplete.js";
+import {
   AUTOPLAY_REQUESTER,
   buildAutoplayQuery,
   normalizeTrackTitleForDedup,
@@ -61,6 +72,7 @@ export interface MusicServiceDeps {
   trackCache: TrackCache;
   logger: Logger;
   spotify?: SpotifyMetadataResolver;
+  youtubeSuggest?: YouTubeSuggestFetcher;
   spotifyLavaSrcEnabled?: boolean;
   searchSessionTtlMs?: number;
   onPlaybackStateChange?: (guildId: string) => void;
@@ -81,6 +93,7 @@ export class MusicService {
   private readonly trackCache: TrackCache;
   private readonly logger: Logger;
   private readonly spotify: SpotifyMetadataResolver;
+  private readonly youtubeSuggest: YouTubeSuggestFetcher;
   private readonly spotifyLavaSrcEnabled: boolean;
   private readonly searchSessionTtlMs: number;
   private readonly onPlaybackStateChange?: (guildId: string) => void;
@@ -100,6 +113,7 @@ export class MusicService {
     this.trackCache = deps.trackCache;
     this.logger = deps.logger;
     this.spotify = deps.spotify ?? new SpotifyMetadataResolver();
+    this.youtubeSuggest = deps.youtubeSuggest ?? new YouTubeSuggestClient({ logger: deps.logger });
     this.spotifyLavaSrcEnabled = deps.spotifyLavaSrcEnabled ?? false;
     this.searchSessionTtlMs = Math.max(0, deps.searchSessionTtlMs ?? DEFAULT_SEARCH_SESSION_TTL_MS);
     this.onPlaybackStateChange = deps.onPlaybackStateChange;
@@ -697,6 +711,49 @@ export class MusicService {
       track: record.track,
       playedAt: record.playedAt,
     }));
+  }
+
+  async getPlayAutocompleteSuggestions(
+    guildId: string,
+    query: string,
+    limit = DEFAULT_AUTOCOMPLETE_LIMIT,
+  ): Promise<AutocompleteChoice[]> {
+    const safeLimit = Math.max(1, Math.min(MAX_DISCORD_CHOICES, Math.floor(limit)));
+    const trimmed = query.trim();
+
+    if (!trimmed) {
+      const historyRecords = this.history.searchRecentDistinct(guildId, "", safeLimit);
+      return buildPlayAutocompleteChoices({
+        query: "",
+        historyTracks: historyRecords.map((record) => record.track),
+        youtubeSuggestions: [],
+        limit: safeLimit,
+      });
+    }
+
+    const historyCap = Math.min(MAX_HISTORY_CHOICES_WHEN_TYPING, safeLimit);
+    const historyRecords = this.history.searchRecentDistinct(guildId, trimmed, historyCap);
+
+    if (isUrlLikeQuery(trimmed)) {
+      return buildPlayAutocompleteChoices({
+        query: trimmed,
+        historyTracks: historyRecords.map((record) => record.track),
+        youtubeSuggestions: [],
+        limit: safeLimit,
+      });
+    }
+
+    const youtubeSuggestions =
+      trimmed.length >= MIN_YOUTUBE_SUGGEST_QUERY_LENGTH
+        ? await this.youtubeSuggest.suggest(trimmed)
+        : [];
+
+    return buildPlayAutocompleteChoices({
+      query: trimmed,
+      historyTracks: historyRecords.map((record) => record.track),
+      youtubeSuggestions,
+      limit: safeLimit,
+    });
   }
 
   async searchTracks(req: SearchTracksRequest): Promise<SearchTracksResult> {

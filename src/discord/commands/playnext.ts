@@ -11,6 +11,7 @@ import {
   type PlayerCardManager,
 } from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
+import { handleQueryAutocomplete } from "./play.js";
 
 export const playnextCommand: SlashCommand = {
   data: new SlashCommandBuilder()
@@ -20,8 +21,11 @@ export const playnextCommand: SlashCommand = {
       option
         .setName("query")
         .setDescription("YouTube or Spotify link/playlist, or song title")
-        .setRequired(true),
+        .setRequired(true)
+        .setAutocomplete(true),
     ),
+
+  autocomplete: handleQueryAutocomplete,
 
   async execute(
     interaction: ChatInputCommandInteraction,

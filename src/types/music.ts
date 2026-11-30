@@ -249,6 +249,11 @@ export interface JumpResult {
   position: number;
 }
 
+export interface AutocompleteChoice {
+  name: string;
+  value: string;
+}
+
 export type MusicErrorCode =
   | "NOT_IN_VOICE"
   | "DIFFERENT_VOICE_CHANNEL"

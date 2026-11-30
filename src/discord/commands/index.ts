@@ -1,6 +1,7 @@
 import {
   REST,
   Routes,
+  type AutocompleteInteraction,
   type ChatInputCommandInteraction,
   type SlashCommandOptionsOnlyBuilder,
 } from "discord.js";
@@ -36,6 +37,7 @@ export interface SlashCommand {
     music: MusicService,
     cards?: PlayerCardManager,
   ): Promise<void>;
+  autocomplete?(interaction: AutocompleteInteraction, music: MusicService): Promise<void>;
 }
 
 export const ALL_COMMANDS: SlashCommand[] = [

@@ -16,8 +16,10 @@ import {
   toLavalinkTrack,
 } from "../src/music/lavalinkAdapter.js";
 import { MusicService } from "../src/music/musicService.js";
+import type { YouTubeSuggestFetcher } from "../src/music/autocomplete.js";
 import { TrackCache } from "../src/music/trackCache.js";
 import type {
+  AutocompleteChoice,
   CreatePlayerParams,
   GuildPlayerAdapter,
   LoopMode,
@@ -51,10 +53,11 @@ function makeTrack(id: string, requester: TrackRequesterInfo): MusicTrack {
   };
 }
 
-function createInMemoryMusicService() {
+function createInMemoryMusicService(options: { youtubeSuggest?: YouTubeSuggestFetcher } = {}) {
   const db = new MuzakDatabase(":memory:");
   const history = new HistoryRepository(db.db);
   const trackCache = new TrackCache(300_000, 50);
+  const youtubeSuggest = options.youtubeSuggest ?? { suggest: async () => [] };
 
   let service!: MusicService;
 
@@ -217,10 +220,11 @@ function createInMemoryMusicService() {
     players: manager,
     history,
     trackCache,
+    youtubeSuggest,
     logger: silentLogger,
   });
 
-  return { db, service };
+  return { db, history, service };
 }
 
 test("handleInteraction executes /play, /skip, button prev, and surfaces MusicError embeds", async () => {
@@ -1134,6 +1138,116 @@ test("/queue pagination buttons, /playnext float-to-bottom, and ephemeral /move,
     await handleInteraction(makeSlash("jump", { ints: { position: 2 } }), service, silentLogger, cards);
     assert.equal(service.getQueue("g1").current?.identifier, "q1");
     assert.equal(interactions.at(-1)?.ephemeral, false);
+  } finally {
+    db.close();
+  }
+});
+
+test("handleInteraction routes /play and /playnext autocomplete across SQLite history, YouTube suggest, URLs, and expired interactions", async () => {
+  const suggestCalls: string[] = [];
+  const { db, history, service } = createInMemoryMusicService({
+    youtubeSuggest: {
+      suggest: async (q) => {
+        suggestCalls.push(q);
+        return [
+          "daft",
+          "daft punk instant crush",
+          "daft punk get lucky",
+          "daft punk around the world",
+        ];
+      },
+    },
+  });
+
+  try {
+    const requester = { id: "u1", tag: "Alice#0001" };
+    history.recordPlay("g1", {
+      ...makeTrack("ic1", requester),
+      title: "Instant Crush",
+      author: "Daft Punk",
+      uri: "https://www.youtube.com/watch?v=ic1&pp=tracking",
+    }, 1000);
+    history.recordPlay("g1", {
+      ...makeTrack("ic1", requester),
+      title: "Instant Crush",
+      author: "Daft Punk",
+      uri: "https://www.youtube.com/watch?v=ic1",
+    }, 2000);
+    history.recordPlay("g1", {
+      ...makeTrack("td1", requester),
+      title: "Teardrop",
+      author: "Massive Attack",
+      uri: "https://www.youtube.com/watch?v=td1",
+    }, 3000);
+
+    const makeAutocomplete = (
+      commandName: string,
+      value: string,
+      respondImpl?: (choices: AutocompleteChoice[]) => Promise<void>,
+    ) => {
+      const captured: AutocompleteChoice[][] = [];
+      let responded = false;
+      const interaction = {
+        guildId: "g1",
+        channelId: "tc1",
+        commandName,
+        user: requester,
+        get responded() {
+          return responded;
+        },
+        options: {
+          getFocused: () => ({ name: "query", value }),
+        },
+        isAutocomplete: () => true,
+        isChatInputCommand: () => false,
+        isButton: () => false,
+        isStringSelectMenu: () => false,
+        isRepliable: () => false,
+        respond: async (choices: AutocompleteChoice[]) => {
+          if (respondImpl) {
+            await respondImpl(choices);
+          }
+          responded = true;
+          captured.push(choices);
+        },
+      } as unknown as Interaction;
+      return { interaction, captured };
+    };
+
+    // 1. Empty /play focus returns deduplicated recent SQLite history without hitting YouTube suggest
+    const emptyCase = makeAutocomplete("play", "");
+    await handleInteraction(emptyCase.interaction, service, silentLogger);
+    assert.equal(suggestCalls.length, 0);
+    assert.deepEqual(emptyCase.captured[0], [
+      { name: "🕘 Teardrop — Massive Attack", value: "https://www.youtube.com/watch?v=td1" },
+      { name: "🕘 Instant Crush — Daft Punk", value: "https://www.youtube.com/watch?v=ic1" },
+    ]);
+
+    // 2. Typing on /playnext pins exact query at index 0, then history match, then deduplicated YouTube suggestions
+    const typedCase = makeAutocomplete("playnext", "daft");
+    await handleInteraction(typedCase.interaction, service, silentLogger);
+    assert.deepEqual(suggestCalls, ["daft"]);
+    const typedChoices = typedCase.captured[0]!;
+    assert.deepEqual(typedChoices[0], { name: "🔍 daft", value: "daft" });
+    assert.equal(typedChoices[1]?.name, "🕘 Instant Crush — Daft Punk");
+    assert.equal(typedChoices[1]?.value, "https://www.youtube.com/watch?v=ic1");
+    assert.equal(typedChoices[2]?.name, "🔍 daft punk instant crush");
+    assert.equal(typedChoices[2]?.value, "daft punk instant crush");
+    assert.equal(typedChoices.filter((c) => c.value === "daft").length, 1);
+
+    // 3. Pasted URL skips YouTube suggestions completely
+    const urlCase = makeAutocomplete("play", "https://youtu.be/ic1");
+    await handleInteraction(urlCase.interaction, service, silentLogger);
+    assert.deepEqual(suggestCalls, ["daft"]);
+    assert.equal(urlCase.captured[0]?.length, 0);
+
+    // 4. Expired Discord autocomplete error (10062) is swallowed silently
+    const expiredCase = makeAutocomplete("play", "daft", async () => {
+      const err = new Error("Unknown interaction") as Error & { code: number };
+      err.code = 10062;
+      throw err;
+    });
+    await handleInteraction(expiredCase.interaction, service, silentLogger);
   } finally {
     db.close();
   }

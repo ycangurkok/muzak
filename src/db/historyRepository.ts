@@ -26,6 +26,16 @@ interface RawHistoryRow {
   played_at: number;
 }
 
+const HISTORY_SCAN_LIMIT = 500;
+
+function normalizeWhitespace(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function escapeSqlLike(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
 function rowToRecord(row: RawHistoryRow): HistoryRecord {
   return {
     id: Number(row.id),
@@ -56,6 +66,8 @@ export class HistoryRepository {
   private readonly beforeIdStmt;
   private readonly byRequesterStmt;
   private readonly byIdStmt;
+  private readonly recentDistinctStmt;
+  private readonly searchDistinctLikeStmt;
 
   constructor(private readonly db: DatabaseSync) {
     this.insertStmt = this.db.prepare(`
@@ -91,6 +103,33 @@ export class HistoryRepository {
       SELECT * FROM play_history
       WHERE guild_id = ? AND id = ?
       LIMIT 1
+    `);
+
+    this.recentDistinctStmt = this.db.prepare(`
+      SELECT h.*
+      FROM play_history h
+      INNER JOIN (
+        SELECT MAX(id) AS max_id
+        FROM play_history
+        WHERE guild_id = ?
+        GROUP BY identifier
+      ) latest ON h.id = latest.max_id
+      ORDER BY h.id DESC
+      LIMIT ?
+    `);
+
+    this.searchDistinctLikeStmt = this.db.prepare(`
+      SELECT h.*
+      FROM play_history h
+      INNER JOIN (
+        SELECT MAX(id) AS max_id
+        FROM play_history
+        WHERE guild_id = ?
+          AND (title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR uri LIKE ? ESCAPE '\\' OR identifier LIKE ? ESCAPE '\\')
+        GROUP BY identifier
+      ) latest ON h.id = latest.max_id
+      ORDER BY h.id DESC
+      LIMIT ?
     `);
   }
 
@@ -132,5 +171,94 @@ export class HistoryRepository {
   getById(guildId: string, id: number): HistoryRecord | null {
     const row = this.byIdStmt.get(guildId, id) as unknown as RawHistoryRow | undefined;
     return row ? rowToRecord(row) : null;
+  }
+
+  /**
+   * Returns up to `limit` distinct tracks (deduplicated by track identifier, keeping the latest play)
+   * matching `query` for autocomplete suggestions, ranked by match strength then recency.
+   */
+  searchRecentDistinct(guildId: string, query: string, limit = 10): HistoryRecord[] {
+    const safeLimit = Math.max(1, Math.min(25, Math.floor(limit)));
+    const normalized = normalizeWhitespace(query);
+
+    if (!normalized) {
+      const rows = this.recentDistinctStmt.all(guildId, safeLimit) as unknown as RawHistoryRow[];
+      return rows.map(rowToRecord);
+    }
+
+    const normalizedLower = normalized.toLowerCase();
+    const tokens = normalizedLower.split(" ").filter(Boolean).slice(0, 6);
+    if (tokens.length === 0) {
+      const rows = this.recentDistinctStmt.all(guildId, safeLimit) as unknown as RawHistoryRow[];
+      return rows.map(rowToRecord);
+    }
+
+    const scannedRows = this.recentDistinctStmt.all(
+      guildId,
+      HISTORY_SCAN_LIMIT,
+    ) as unknown as RawHistoryRow[];
+    const scannedRecords = scannedRows.map(rowToRecord);
+
+    const scoreRecord = (record: HistoryRecord): number | null => {
+      const titleLower = record.track.title.toLowerCase();
+      const authorLower = record.track.author.toLowerCase();
+      const uriLower = record.track.uri.toLowerCase();
+      const identifierLower = record.track.identifier.toLowerCase();
+
+      const allTokensInTitleOrAuthor = tokens.every(
+        (token) => titleLower.includes(token) || authorLower.includes(token),
+      );
+      const matchesUriOrId =
+        uriLower.includes(normalizedLower) || identifierLower.includes(normalizedLower);
+
+      if (!allTokensInTitleOrAuthor && !matchesUriOrId) {
+        return null;
+      }
+
+      if (titleLower.startsWith(normalizedLower) || authorLower.startsWith(normalizedLower)) {
+        return 0;
+      }
+      if (titleLower.includes(normalizedLower) || authorLower.includes(normalizedLower)) {
+        return 1;
+      }
+      return 2;
+    };
+
+    const matchedById = new Map<number, { record: HistoryRecord; rank: number }>();
+    for (const record of scannedRecords) {
+      const rank = scoreRecord(record);
+      if (rank !== null) {
+        matchedById.set(record.id, { record, rank });
+      }
+    }
+
+    // If a guild has more than HISTORY_SCAN_LIMIT distinct tracks and we still need matches,
+    // query SQLite directly with the first token so older favorites remain discoverable.
+    if (matchedById.size < safeLimit && scannedRecords.length >= HISTORY_SCAN_LIMIT) {
+      const firstToken = tokens[0]!;
+      const likePattern = `%${escapeSqlLike(firstToken)}%`;
+      const fallbackRows = this.searchDistinctLikeStmt.all(
+        guildId,
+        likePattern,
+        likePattern,
+        likePattern,
+        likePattern,
+        HISTORY_SCAN_LIMIT,
+      ) as unknown as RawHistoryRow[];
+
+      for (const row of fallbackRows) {
+        const record = rowToRecord(row);
+        if (matchedById.has(record.id)) continue;
+        const rank = scoreRecord(record);
+        if (rank !== null) {
+          matchedById.set(record.id, { record, rank });
+        }
+      }
+    }
+
+    return [...matchedById.values()]
+      .sort((a, b) => a.rank - b.rank || b.record.id - a.record.id)
+      .slice(0, safeLimit)
+      .map((entry) => entry.record);
   }
 }

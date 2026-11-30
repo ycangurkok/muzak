@@ -63,3 +63,62 @@ test("HistoryRepository persists and queries tracks in reverse chronological ord
     db.close();
   }
 });
+
+test("HistoryRepository searchRecentDistinct deduplicates, matches tokens, Unicode, and URLs", () => {
+  const db = new MuzakDatabase(":memory:");
+  try {
+    const repo = new HistoryRepository(db.db);
+
+    const track = (id: string, title: string, author: string, uri?: string): MusicTrack => ({
+      ...sampleTrack(id),
+      title,
+      author,
+      uri: uri ?? `https://www.youtube.com/watch?v=${id}`,
+    });
+
+    repo.recordPlay("g1", track("old-id", "Daft Punk - Instant Crush", "Daft Punk"), 1000);
+    repo.recordPlay("g1", track("v1", "Şebnem Ferah - Sigara", "Şebnem Ferah"), 2000);
+    repo.recordPlay("g1", track("v2", "Around the World", "Daft Punk"), 3000);
+    // Re-play old-id later so it moves to the most recent position and is deduplicated
+    repo.recordPlay("g1", track("old-id", "Daft Punk - Instant Crush", "Daft Punk"), 4000);
+    repo.recordPlay("g1", track("v3", "My Love Will Never Die", "Claire Wyndham"), 5000);
+    repo.recordPlay("g2", track("other-guild", "Daft Punk - Aerodynamic", "Daft Punk"), 6000);
+
+    // Empty query returns distinct tracks in reverse chronological order scoped to guild
+    const empty = repo.searchRecentDistinct("g1", "", 10);
+    assert.deepEqual(
+      empty.map((r) => r.track.identifier),
+      ["v3", "old-id", "v2", "v1"],
+    );
+
+    // Multi-token match across author + title + prefix priority
+    const daft = repo.searchRecentDistinct("g1", "daft around", 10);
+    assert.deepEqual(
+      daft.map((r) => r.track.identifier),
+      ["v2"],
+    );
+
+    // Prefix on title/author ranks before substring-only matches
+    const aroundVsCrush = repo.searchRecentDistinct("g1", "daft", 10);
+    assert.deepEqual(
+      aroundVsCrush.map((r) => r.track.identifier),
+      ["old-id", "v2"],
+    );
+
+    // Unicode case-insensitive match
+    const unicodeMatch = repo.searchRecentDistinct("g1", "şebnem", 10);
+    assert.deepEqual(
+      unicodeMatch.map((r) => r.track.identifier),
+      ["v1"],
+    );
+
+    // URL / videoId matching
+    const urlMatch = repo.searchRecentDistinct("g1", "watch?v=v3", 10);
+    assert.deepEqual(
+      urlMatch.map((r) => r.track.identifier),
+      ["v3"],
+    );
+  } finally {
+    db.close();
+  }
+});

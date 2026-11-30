@@ -1,5 +1,6 @@
 import {
   SlashCommandBuilder,
+  type AutocompleteInteraction,
   type ChatInputCommandInteraction,
   type GuildMember,
 } from "discord.js";
@@ -12,6 +13,25 @@ import {
 } from "../playerCardManager.js";
 import type { SlashCommand } from "./index.js";
 
+export async function handleQueryAutocomplete(
+  interaction: AutocompleteInteraction,
+  music: MusicService,
+): Promise<void> {
+  if (!interaction.guildId) {
+    await interaction.respond([]);
+    return;
+  }
+
+  const focused = interaction.options.getFocused(true);
+  if (focused.name !== "query") {
+    await interaction.respond([]);
+    return;
+  }
+
+  const choices = await music.getPlayAutocompleteSuggestions(interaction.guildId, focused.value);
+  await interaction.respond(choices);
+}
+
 export const playCommand: SlashCommand = {
   data: new SlashCommandBuilder()
     .setName("play")
@@ -20,8 +40,11 @@ export const playCommand: SlashCommand = {
       option
         .setName("query")
         .setDescription("YouTube or Spotify link/playlist, or song title")
-        .setRequired(true),
+        .setRequired(true)
+        .setAutocomplete(true),
     ),
+
+  autocomplete: handleQueryAutocomplete,
 
   async execute(
     interaction: ChatInputCommandInteraction,

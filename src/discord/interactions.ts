@@ -398,6 +398,44 @@ export async function handleInteraction(
   const startedAt = performance.now();
   let deferredUpdate = false;
   try {
+    if (typeof interaction.isAutocomplete === "function" && interaction.isAutocomplete()) {
+      const command = COMMAND_MAP.get(interaction.commandName);
+      if (!command?.autocomplete) {
+        await interaction.respond([]).catch(() => {});
+        return;
+      }
+      try {
+        await command.autocomplete(interaction, music);
+        logger.debug("Completed autocomplete interaction", {
+          command: interaction.commandName,
+          guildId: interaction.guildId,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        });
+      } catch (error) {
+        const code =
+          typeof (error as { code?: unknown })?.code === "number"
+            ? (error as { code: number }).code
+            : null;
+        if (code === 10062 || code === 40060) {
+          logger.debug("Autocomplete interaction expired before response", {
+            command: interaction.commandName,
+            code,
+            elapsedMs: Math.round(performance.now() - startedAt),
+          });
+          return;
+        }
+        logger.warn("Autocomplete handler failed", {
+          command: interaction.commandName,
+          error: error instanceof Error ? error.message : String(error),
+          elapsedMs: Math.round(performance.now() - startedAt),
+        });
+        if (!interaction.responded) {
+          await interaction.respond([]).catch(() => {});
+        }
+      }
+      return;
+    }
+
     if (interaction.isChatInputCommand()) {
       logger.info("Received slash command", {
         command: interaction.commandName,

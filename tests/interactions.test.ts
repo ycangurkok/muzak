@@ -237,6 +237,8 @@ test("handleInteraction executes /play, /skip, button prev, and surfaces MusicEr
       } as unknown as Interaction;
     };
 
+    const deferCalls: Array<{ customId?: string; method: "deferReply" | "deferUpdate" }> = [];
+
     const makeButtonInteraction = (customId: string, voiceChannelId: string | null): Interaction => {
       let deferred = false;
       return {
@@ -251,7 +253,14 @@ test("handleInteraction executes /play, /skip, button prev, and surfaces MusicEr
         isButton: () => true,
         isStringSelectMenu: () => false,
         isRepliable: () => true,
-        deferReply: async () => { deferred = true; },
+        deferReply: async () => {
+          deferred = true;
+          deferCalls.push({ customId, method: "deferReply" });
+        },
+        deferUpdate: async () => {
+          deferred = true;
+          deferCalls.push({ customId, method: "deferUpdate" });
+        },
         reply: async (payload: unknown) => { replies.push({ type: "reply", payload }); },
         editReply: async (payload: unknown) => { replies.push({ type: "editReply", payload }); },
         followUp: async (payload: unknown) => { replies.push({ type: "followUp", payload }); },
@@ -288,13 +297,31 @@ test("handleInteraction executes /play, /skip, button prev, and surfaces MusicEr
     const lastReply = replies[replies.length - 1]?.payload as { embeds: Array<{ toJSON(): { description?: string } }> };
     assert.ok(lastReply.embeds[0]?.toJSON().description?.includes("Join a voice channel"));
 
-    // Pause/resume & restart buttons + /seek + /clear + /history select menu replay
+    // Pause/resume & restart buttons update the existing message in place via deferUpdate
     await handleInteraction(
       makeButtonInteraction(BUTTON_IDS.togglePause, "vc-1"),
       service,
       silentLogger,
     );
     assert.equal(service.getQueue("g1").paused, true);
+    assert.equal(deferCalls[deferCalls.length - 1]?.method, "deferUpdate");
+    const pausedEmbed = (
+      replies[replies.length - 1]?.payload as {
+        embeds: Array<{ toJSON(): { title?: string; footer?: { text: string } } }>;
+      }
+    ).embeds[0]?.toJSON();
+    assert.equal(pausedEmbed?.title, "Paused");
+    assert.ok(pausedEmbed?.footer?.text.includes("Paused by Alice#0001"));
+
+    // Clicking an in-place button outside VC sends an ephemeral followUp instead of overwriting the player card
+    await handleInteraction(
+      makeButtonInteraction(BUTTON_IDS.togglePause, null),
+      service,
+      silentLogger,
+    );
+    const notInVcFollowUp = replies[replies.length - 1];
+    assert.equal(notInVcFollowUp?.type, "followUp");
+    assert.equal((notInVcFollowUp?.payload as { ephemeral?: boolean }).ephemeral, true);
 
     await handleInteraction(
       makeButtonInteraction(BUTTON_IDS.restart, "vc-1"),
@@ -302,6 +329,14 @@ test("handleInteraction executes /play, /skip, button prev, and surfaces MusicEr
       silentLogger,
     );
     assert.equal(service.getQueue("g1").paused, false);
+    assert.equal(deferCalls[deferCalls.length - 1]?.method, "deferUpdate");
+    const restartEmbed = (
+      replies[replies.length - 1]?.payload as {
+        embeds: Array<{ toJSON(): { title?: string; footer?: { text: string } } }>;
+      }
+    ).embeds[0]?.toJSON();
+    assert.equal(restartEmbed?.title, "Now Playing");
+    assert.ok(restartEmbed?.footer?.text.includes("Restarted & resumed by Alice#0001"));
 
     await handleInteraction(
       makeSlashInteraction("seek", "vc-1", "1:15"),
@@ -309,7 +344,7 @@ test("handleInteraction executes /play, /skip, button prev, and surfaces MusicEr
       silentLogger,
     );
 
-    // /loop single -> /loop playlist -> cycle button -> off, plus /shuffle
+    // /loop single -> /loop playlist -> cycle button edits existing message in place
     await handleInteraction(
       makeSlashInteraction("loop", "vc-1", "single"),
       service,
@@ -323,6 +358,21 @@ test("handleInteraction executes /play, /skip, button prev, and surfaces MusicEr
       silentLogger,
     );
     assert.equal(service.getQueue("g1").loopMode, "playlist");
+    assert.equal(deferCalls[deferCalls.length - 1]?.method, "deferUpdate");
+    const loopEmbed = (
+      replies[replies.length - 1]?.payload as {
+        embeds: Array<{
+          toJSON(): {
+            title?: string;
+            fields?: Array<{ name: string; value: string }>;
+            footer?: { text: string };
+          };
+        }>;
+      }
+    ).embeds[0]?.toJSON();
+    assert.equal(loopEmbed?.title, "Now Playing");
+    assert.ok(loopEmbed?.fields?.some((f) => f.name === "Loop" && f.value.includes("Playlist")));
+    assert.ok(loopEmbed?.footer?.text.includes("Loop: Playlist (by Alice#0001)"));
 
     await handleInteraction(
       makeSlashInteraction("play", "vc-1", "https://youtu.be/three"),

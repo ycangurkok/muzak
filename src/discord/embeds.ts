@@ -146,6 +146,49 @@ export function buildSearchSelectRow(
   return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
 }
 
+export interface NowPlayingEmbedOptions {
+  paused?: boolean;
+  loopMode?: LoopMode;
+  actionNote?: string | null;
+}
+
+export function buildNowPlayingEmbed(
+  track: MusicTrack,
+  options: NowPlayingEmbedOptions = {},
+): EmbedBuilder {
+  const paused = options.paused ?? false;
+  const loopMode = options.loopMode ?? "off";
+  const duration = formatDuration(track.durationMs, track.isStream);
+
+  const fields = [
+    { name: "Channel", value: track.author, inline: true },
+    { name: "Duration", value: duration, inline: true },
+  ];
+
+  if (loopMode !== "off") {
+    fields.push({
+      name: "Loop",
+      value: loopMode === "single" ? "🔂 Single" : "🔁 Playlist",
+      inline: true,
+    });
+  }
+
+  const footerParts = [`Requested by ${track.requester.tag}`];
+  if (options.actionNote) {
+    footerParts.push(options.actionNote);
+  }
+
+  const embed = new EmbedBuilder()
+    .setColor(paused ? COLORS.warning : COLORS.playing)
+    .setTitle(paused ? "Paused" : "Now Playing")
+    .setDescription(trackLink(track))
+    .addFields(fields)
+    .setFooter({ text: footerParts.join(" • ") });
+
+  if (track.artworkUrl) embed.setThumbnail(track.artworkUrl);
+  return embed;
+}
+
 export function buildPlayResultEmbed(result: PlayResult): EmbedBuilder {
   const { track } = result;
   const duration = formatDuration(track.durationMs, track.isStream);
@@ -167,18 +210,7 @@ export function buildPlayResultEmbed(result: PlayResult): EmbedBuilder {
   }
 
   if (result.mode === "playing") {
-    const embed = new EmbedBuilder()
-      .setColor(COLORS.playing)
-      .setTitle("Now Playing")
-      .setDescription(`${trackLink(track)}`)
-      .addFields(
-        { name: "Channel", value: track.author, inline: true },
-        { name: "Duration", value: duration, inline: true },
-      )
-      .setFooter({ text: `Requested by ${track.requester.tag}` });
-
-    if (track.artworkUrl) embed.setThumbnail(track.artworkUrl);
-    return embed;
+    return buildNowPlayingEmbed(track);
   }
 
   const embed = new EmbedBuilder()

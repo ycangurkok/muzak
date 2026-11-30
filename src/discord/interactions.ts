@@ -13,22 +13,22 @@ import {
   SELECT_IDS,
   buildErrorEmbed,
   buildLoopEmbed,
-  buildPauseEmbed,
+  buildNowPlayingEmbed,
   buildPlayerControlsRow,
   buildPlayResultEmbed,
   buildPrevEmbed,
-  buildRestartEmbed,
   buildSkipEmbed,
 } from "./embeds.js";
 
 async function respondWithError(
   interaction: { deferred: boolean; replied: boolean; reply: Function; editReply: Function; followUp: Function },
   message: string,
+  preferFollowUp = false,
 ): Promise<void> {
   const payload = { embeds: [buildErrorEmbed(message)], components: [] };
-  if (interaction.deferred) {
+  if (interaction.deferred && !preferFollowUp) {
     await interaction.editReply(payload);
-  } else if (interaction.replied) {
+  } else if (interaction.deferred || interaction.replied) {
     await interaction.followUp({ ...payload, ephemeral: true });
   } else {
     await interaction.reply({ ...payload, ephemeral: true });
@@ -38,6 +38,7 @@ async function respondWithError(
 async function handleButtonInteraction(
   interaction: ButtonInteraction,
   music: MusicService,
+  onDeferredUpdate: () => void,
 ): Promise<void> {
   if (!interaction.guildId) return;
 
@@ -73,42 +74,71 @@ async function handleButtonInteraction(
   }
 
   if (interaction.customId === BUTTON_IDS.togglePause) {
-    await interaction.deferReply();
+    await interaction.deferUpdate();
+    onDeferredUpdate();
     const result = await music.togglePause({
       guildId: interaction.guildId,
       voiceChannelId,
     });
     const queue = music.getQueue(interaction.guildId);
+    const actionNote = `${result.paused ? "Paused" : "Resumed"} by ${interaction.user.tag}`;
     await interaction.editReply({
-      embeds: [buildPauseEmbed(result)],
+      embeds: [
+        buildNowPlayingEmbed(result.track, {
+          paused: result.paused,
+          loopMode: queue.loopMode,
+          actionNote,
+        }),
+      ],
       components: [buildPlayerControlsRow(result.paused, queue.loopMode)],
     });
     return;
   }
 
   if (interaction.customId === BUTTON_IDS.restart) {
-    await interaction.deferReply();
+    await interaction.deferUpdate();
+    onDeferredUpdate();
     const result = await music.restart({
       guildId: interaction.guildId,
       voiceChannelId,
     });
     const queue = music.getQueue(interaction.guildId);
+    const actionNote = result.resumed
+      ? `Restarted & resumed by ${interaction.user.tag}`
+      : `Restarted from 0:00 by ${interaction.user.tag}`;
     await interaction.editReply({
-      embeds: [buildRestartEmbed(result)],
+      embeds: [
+        buildNowPlayingEmbed(result.track, {
+          paused: false,
+          loopMode: queue.loopMode,
+          actionNote,
+        }),
+      ],
       components: [buildPlayerControlsRow(false, queue.loopMode)],
     });
     return;
   }
 
   if (interaction.customId === BUTTON_IDS.cycleLoop) {
-    await interaction.deferReply();
+    await interaction.deferUpdate();
+    onDeferredUpdate();
     const result = await music.setLoop({
       guildId: interaction.guildId,
       voiceChannelId,
     });
     const queue = music.getQueue(interaction.guildId);
+    const currentTrack = queue.current ?? result.currentTrack;
+    const loopLabel =
+      result.mode === "single" ? "Single" : result.mode === "playlist" ? "Playlist" : "Off";
+    const embed = currentTrack
+      ? buildNowPlayingEmbed(currentTrack, {
+          paused: queue.paused,
+          loopMode: result.mode,
+          actionNote: `Loop: ${loopLabel} (by ${interaction.user.tag})`,
+        })
+      : buildLoopEmbed(result);
     await interaction.editReply({
-      embeds: [buildLoopEmbed(result)],
+      embeds: [embed],
       components: [buildPlayerControlsRow(queue.paused, result.mode)],
     });
   }
@@ -188,6 +218,7 @@ export async function handleInteraction(
   logger: Logger,
 ): Promise<void> {
   const startedAt = performance.now();
+  let deferredUpdate = false;
   try {
     if (interaction.isChatInputCommand()) {
       logger.info("Received slash command", {
@@ -214,7 +245,9 @@ export async function handleInteraction(
         guildId: interaction.guildId,
         user: interaction.user.tag,
       });
-      await handleButtonInteraction(interaction, music);
+      await handleButtonInteraction(interaction, music, () => {
+        deferredUpdate = true;
+      });
       return;
     }
 
@@ -246,7 +279,7 @@ export async function handleInteraction(
     }
 
     if (interaction.isRepliable()) {
-      await respondWithError(interaction, message).catch((replyErr) => {
+      await respondWithError(interaction, message, deferredUpdate).catch((replyErr) => {
         logger.error("Failed to send error response to Discord interaction", {
           error: replyErr instanceof Error ? replyErr.message : String(replyErr),
         });

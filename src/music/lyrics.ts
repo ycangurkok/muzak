@@ -41,7 +41,7 @@ const LRCLIB_BASE_URL = "https://lrclib.net/api";
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_CACHE_TTL_MS = 900_000;
 const DEFAULT_MAX_CACHE_ENTRIES = 100;
-const DEFAULT_USER_AGENT = "Muzak/0.2.0 (https://github.com/ycangurkok/muzak)";
+const DEFAULT_USER_AGENT = "Muzak/0.3.0 (https://github.com/ycangurkok/muzak)";
 
 const LRC_TIMESTAMP_RE = /\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g;
 

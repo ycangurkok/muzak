@@ -1,7 +1,7 @@
 param(
   [string]$BundleDir = "release-staging\muzak",
   [string]$OutDir = "release-artifacts",
-  [string]$Version = "0.1.0"
+  [string]$Version = "0.3.0"
 )
 
 $ErrorActionPreference = "Stop"

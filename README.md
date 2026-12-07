@@ -1,115 +1,138 @@
-# Muzak — High-Performance Discord Music Bot
+<div align="center">
 
-A low-latency Discord music bot inspired by Groovy, built with **TypeScript**, **`discord.js` v14**, **Lavalink v4** (`youtube-source` + `yt-cipher` + automated `pot-provider`), and embedded **SQLite** (`node:sqlite`).
+<img src="assets/muzak-icon.png" alt="Muzak icon" width="128" />
+
+# Muzak
+
+A fast, low-latency Discord music bot inspired by Groovy — built with **TypeScript**, **`discord.js` v14**, **Lavalink v4**, and embedded **SQLite**.
+
+[Features](#features) • [Commands](#commands) • [Quick Start](#quick-start) • [Development](#development) • [Credits](#credits)
+
+</div>
+
+---
 
 ## Features
 
-- **Fast voice join & YouTube/Spotify playback (`/play`)**: Joins your voice channel and resolves YouTube links/playlists or Spotify tracks/playlists/albums (`open.spotify.com`, `spotify:` URIs, `spotify.link` short links) **in parallel**. YouTube streams via Lavalink's Opus passthrough; Spotify works out of the box with zero API keys (lazy-resolving playlist tracks on YouTube Music) and optionally supports native LavaSrc credentials.
-- **Interactive YouTube Search (`/search`)**: Search YouTube directly and pick from the top 5 results via a dropdown menu to play immediately or append to the queue.
-- **Queueing & Clearing (`/queue`, `/shuffle`, `/clear`)**: Adding songs while playing queues them without interruption; `/shuffle` randomizes the upcoming queue; `/clear` stops playback and empties the queue while staying in voice.
-- **Playback Controls (`/pause`, `/resume`, `/skip`, `/prev`, `/restart`, `/seek`, `/loop`)**:
-  - `/pause` & `/resume`: Pause and resume playback cleanly.
-  - `/skip` & `/prev`: Step forward and backward through the queue and history (putting the current track back at `#1` on `/prev`).
-  - `/restart`: Restart the currently playing track from `0:00`.
-  - `/seek <timestamp>`: Seek to an exact second using `MM:SS` (or `HH:MM:SS` for tracks longer than 1 hour).
-  - `/loop [single|playlist|off]`: Loop a single song, loop the entire queue/playlist, turn looping off, or omit the option to cycle modes.
-- **Playback History (`/history [user] [limit]`)**: Browse recently played tracks (optionally filtered by a specific friend) and pick any track from the dropdown to play or queue it immediately from SQLite without re-searching YouTube.
-- **Dynamic Bot Presence**: Automatically reflects live playback state (now playing track & artist, duration, requester, paused indicator, loop mode, queue count, or idle `/play` hint) in Discord's member list and profile popout.
-- **Leave (`/leave`)**: Disconnect cleanly from the voice channel and destroy the active player.
-- **Interactive Controls**: `⏮️ Prev`, `⏸️ Pause / ▶️ Resume`, `⏭️ Skip`, `🔄 Restart`, and `🔁 Loop` buttons attached directly to playback embeds.
-- **Optional Prefix Commands**: Set `PREFIX_COMMANDS_ENABLED=true` in `.env` (after enabling *Message Content Intent* in the Discord Developer Portal) to also use `!play` (`!p`), `!search` (`!find`), `!pause`, `!resume`, `!skip` (`!s`), `!prev` (`!b`), `!restart`, `!seek`, `!loop` (`!l`), `!shuffle` (`!sh`), `!clear` (`!stop`), `!queue` (`!q`), `!history` (`!h`), and `!leave` (`!dc`).
-
-## Architecture Highlights
-
-- **Parallel Voice Connect + Track Resolution**: `player.connect()` and YouTube track resolution run concurrently via `Promise.all` to cut time-to-first-audio.
-- **Lavalink v4 + `youtube-source`**: Keeps YouTube InnerTube clients warm in memory (no `yt-dlp` cold starts) and streams native 48kHz Opus directly to Discord.
-- **Short-TTL LRU Track Cache**: Normalizes YouTube links (`youtube.com`, `youtu.be`, `music.youtube.com`, `shorts`) and caches recent lookups so repeat plays skip search latency.
-- **SQLite Play History (`data/muzak.db`)**: Uses WAL-mode `node:sqlite` (`DatabaseSync`) with zero native C++ build dependencies, logging every played track (including Lavalink's encoded payload and requester) to power `/prev` persistence and future custom playlists/history features.
+- **Fast YouTube & Spotify Playback** — Joins voice and resolves YouTube links/playlists or Spotify tracks, albums, and playlists (`open.spotify.com`, `spotify:` URIs, `spotify.link`) in parallel with zero API keys required.
+- **Live `/play` & `/playnext` Autocomplete** — Suggests tracks as you type from your recent SQLite history (`🕘`) and live YouTube search suggestions (`🔍`), keeping your exact input selected by default.
+- **Floating Live Player Card** — Auto-reposting Now Playing card with progress bar and interactive buttons (`⏮️ Prev`, `⏸️ Pause`, `⏭️ Skip`, `🔄 Restart`, `🔁 Loop`), while utility commands reply ephemerally to keep chat clean.
+- **Full Queue Control** — Reorder, jump to, remove, insert next, shuffle, loop (`single` / `playlist` / `off`), and browse multi-page queues with pagination buttons.
+- **Autoplay / Radio Mode** — Automatically queues related tracks via YouTube Mix (`RD<videoId>`) with SQLite history deduplication when the queue finishes.
+- **Zero-Key Lyrics (`/lyrics`)** — Fetches cleaned, paginated lyrics from LRCLIB for the current track or any search query (with instrumental detection).
+- **Smart Auto-Leave & Live Presence** — Reflects playback state in Discord presence and disconnects cleanly when voice channels empty out or stay idle.
 
 ---
 
-## Quick Start (Standalone Click-and-Run — Zero Prerequisites)
+## Commands
 
-Pre-built, 100% self-contained releases (bundling Node 22, a minimal Java 21 JRE, Lavalink v4 + plugins, `yt-cipher`, and `pot-provider`) are published automatically on [GitHub Releases](https://github.com/ycangurkok/muzak/releases):
+All **21 slash commands** are registered automatically. Set `PREFIX_COMMANDS_ENABLED=true` (and enable *Message Content Intent* in the Discord Developer Portal) to also enable `!` prefix aliases.
 
-- **Windows (`x64`):** Download and run **`Muzak-Setup-win-x64.exe`** (per-user installer, no admin prompt) or unzip **`muzak-win-x64.zip`** and double-click `Muzak.exe`.
-- **Linux Desktop (`x64` / `arm64`):** Download **`Muzak-linux-x86_64.AppImage`** (or `Muzak-linux-aarch64.AppImage`), run `chmod +x Muzak-*.AppImage`, and double-click or execute it.
-- **Headless Linux / Raspberry Pi 5 (`arm64`):** Download **`muzak-linux-arm64.tar.gz`**, extract, and run:
-  ```bash
-  ./muzak/muzak --headless
-  ```
-- On first launch, Muzak opens a local setup wizard & live status dashboard in your browser (`http://127.0.0.1:8787`, or an interactive terminal setup wizard on headless SSH) to enter your Discord Bot Token and Application ID. Config, SQLite history, and logs are saved in your OS user data folder (`~/.local/share/muzak` on Linux, `%APPDATA%\Muzak` on Windows; override anytime with `--data-dir <path>`).
-
----
-
-## Quick Start (Docker Compose)
-
-1. **Create a Discord Bot** in the [Discord Developer Portal](https://discord.com/developers/applications):
-   - Copy the **Bot Token** and **Application (Client) ID**.
-   - Invite the bot to your server with scopes `bot` + `applications.commands` and permissions: **View Channels**, **Send Messages**, **Embed Links**, **Connect**, **Speak**.
-2. **Configure environment variables**:
-   ```bash
-   cp .env.example .env
-   ```
-   Fill in `DISCORD_TOKEN` and `DISCORD_CLIENT_ID` (and optionally `DISCORD_GUILD_ID` for instant slash-command registration during development).
-3. **Start Lavalink + Muzak**:
-   ```bash
-   docker compose up --build
-   ```
+| Slash Command | Prefix Alias(es) | What It Does |
+| --- | --- | --- |
+| `/play <query>` | `!play`, `!p` | Play or queue a link, playlist, or search query *(live autocomplete)* |
+| `/playnext <query>` | `!playnext`, `!pn` | Insert a track or playlist right after the current song *(live autocomplete)* |
+| `/search <query>` | `!search`, `!find` | Pick from top 5 YouTube results via dropdown |
+| `/nowplaying` | `!nowplaying`, `!np` | Bring the live Now Playing card & progress bar to the bottom |
+| `/queue [page]` | `!queue`, `!q` | Show the paginated queue (10 tracks/page with Prev/Next buttons) |
+| `/pause` / `/resume` | `!pause`, `!resume` (`!unpause`) | Pause or resume playback |
+| `/skip` / `/prev` | `!skip` (`!s`), `!prev` (`!b`) | Skip forward or step back through session & SQLite history |
+| `/restart` / `/seek <time>` | `!restart`, `!seek` | Restart from `0:00` or seek (`MM:SS` / `HH:MM:SS`) |
+| `/jump <pos>` | `!jump`, `!skipto` | Jump directly to position `#` in the queue |
+| `/move <from> <to>` | `!move`, `!mv` | Move a queued track to another position |
+| `/remove <pos>` | `!remove`, `!rm` | Remove a track from the queue |
+| `/shuffle` / `/clear` | `!shuffle` (`!sh`), `!clear` (`!stop`) | Shuffle upcoming tracks or stop & clear the queue |
+| `/loop [mode]` | `!loop`, `!repeat`, `!l` | Cycle or set `single`, `playlist`, or `off` |
+| `/autoplay [mode]` | `!autoplay`, `!ap`, `!radio` | Toggle Radio Mode (`on` / `off`) when the queue ends |
+| `/lyrics [query]` | `!lyrics`, `!ly` | Fetch paginated lyrics for the current track or a query |
+| `/history [user] [limit]` | `!history`, `!h` | Replay tracks from SQLite playback history |
+| `/leave` | `!leave`, `!dc` | Disconnect from voice and clean up the player |
 
 ---
 
-## Local Development (Without Docker for Bot)
+## Quick Start
 
-Requirements: **Node.js 22.13+** (or **Deno 2.x**) and a running **Lavalink v4** instance using `lavalink/application.yml`.
+> **Discord Bot Setup:** Create an app in the [Discord Developer Portal](https://discord.com/developers/applications), copy your **Bot Token** and **Application ID**, and invite it with scopes `bot` + `applications.commands` and permissions: **View Channels**, **Send Messages**, **Embed Links**, **Connect**, **Speak**.
+
+### Option 1: Standalone Click-and-Run (Zero Prerequisites)
+
+Pre-built bundles (including Node 22, Java 21 JRE, Lavalink v4, `yt-cipher`, and `pot-provider`) are published on [GitHub Releases](https://github.com/ycangurkok/muzak/releases):
+
+- **Windows (`x64`):** Run `Muzak-Setup-win-x64.exe` (or unzip `muzak-win-x64.zip` and launch `Muzak.exe`).
+- **Linux Desktop (`x64` / `arm64`):** Make `Muzak-linux-*.AppImage` executable (`chmod +x`) and run it.
+- **Headless Linux / Raspberry Pi 5 (`arm64`):** Extract `muzak-linux-arm64.tar.gz` and run `./muzak/muzak --headless`.
+
+First launch opens a local setup wizard & dashboard at `http://127.0.0.1:8787` (or a terminal wizard on headless SSH). Data lives in `~/.local/share/muzak` (Linux) or `%APPDATA%\Muzak` (Windows); override with `--data-dir <path>`.
+
+### Option 2: Docker Compose
+
+```bash
+cp .env.example .env
+# Fill in DISCORD_TOKEN and DISCORD_CLIENT_ID (optional: DISCORD_GUILD_ID for instant command sync)
+docker compose up -d --build
+```
+
+---
+
+## Development
+
+<details>
+<summary>Local Dev Commands (Node.js 22.13+ or Deno 2.x + Lavalink v4)</summary>
 
 ```bash
 # Node.js
-npm install
-npm run typecheck
-npm test
-npm run build
-npm run dev
+npm install && npm run typecheck && npm test && npm run dev
 
-# Or with Deno 2
-deno install
-deno task check
-deno task test
-deno task dev
+# Deno 2
+deno install && deno task check && deno task test && deno task dev
 ```
 
-## Project Layout
+</details>
+
+<details>
+<summary>Architecture & Project Layout</summary>
+
+- **Parallel Voice Join + Lookup** — `player.connect()` and track resolution execute concurrently via `Promise.all`.
+- **Lavalink v4 Opus Passthrough** — Keeps InnerTube clients warm with automated `poToken` refreshes (`pot-provider`) and remote cipher solving (`yt-cipher`).
+- **Embedded SQLite (`node:sqlite` WAL)** — Zero native addons; persists playback history for `/history`, `/prev`, `/play` autocomplete, and `/autoplay` deduplication.
 
 ```text
-├── .github/workflows/release.yml # Multi-platform GitHub Actions standalone release pipeline
-├── assets/                       # muzak-icon.png (1024x1024) & multi-size muzak-icon.ico
-├── docker-compose.yml            # yt-cipher + pot-provider + Lavalink v4 + Muzak bot containers
+├── .github/workflows/release.yml # Multi-platform standalone release pipeline
+├── assets/                       # muzak-icon.png & muzak-icon.ico
+├── docker-compose.yml            # yt-cipher + pot-provider + Lavalink v4 + Muzak bot
 ├── Dockerfile                    # Multi-stage Node.js 22 slim build
 ├── lavalink/application.yml      # Lavalink v4 + youtube-source + remoteCipher config
-├── scripts/standalone/           # Self-contained bundle builder, smoke test & OS packagers
+├── scripts/standalone/           # Bundle builder, smoke test & OS packagers
 ├── src/
-│   ├── index.ts                  # Bot bootstrap, Lavalink wiring & shutdown
-│   ├── config.ts                 # Validated environment configuration
-│   ├── standalone/               # Standalone launcher, service supervisor, web UI & CLI wizard
-│   ├── db/
-│   │   ├── database.ts           # SQLite (WAL mode) + schema migrations
-│   │   └── historyRepository.ts  # Guild play history persistence
+│   ├── index.ts                  # Bootstrap, Lavalink events & graceful shutdown
+│   ├── config.ts                 # Validated environment config
+│   ├── db/                       # SQLite WAL migrations & history repository
+│   ├── discord/
+│   │   ├── commands/             # 21 slash commands + /play autocomplete
+│   │   ├── embeds.ts             # Embeds, progress bar, pagination & control rows
+│   │   ├── interactions.ts       # Slash, autocomplete, button & select router
+│   │   ├── playerCardManager.ts  # Single floating live Now Playing card sync
+│   │   ├── autoLeaveManager.ts   # Empty-channel & idle auto-disconnect timers
+│   │   ├── prefixCommands.ts     # Optional ! prefix command handler
+│   │   └── presenceManager.ts    # Dynamic Discord activity presence
 │   ├── music/
-│   │   ├── musicService.ts       # Core playback, queue, search, seek, and history orchestration
-│   │   ├── lavalinkAdapter.ts    # Lavalink v4 client adapter
-│   │   ├── potTokenManager.ts    # Automated poToken + visitorData refresh loop for Lavalink
-│   │   ├── spotify.ts            # Spotify URL parser, embed resolver & match scorer
-│   │   ├── timestamp.ts          # MM:SS and HH:MM:SS seek timestamp parser
-│   │   ├── trackCache.ts         # TTL + LRU resolved track cache
-│   │   └── youtube.ts            # YouTube URL normalization & parsing
-│   └── discord/
-│       ├── commands/             # /play, /search, /pause, /resume, /skip, /prev, /restart, /seek, /loop, /shuffle, /clear, /queue, /history, /leave
-│       ├── embeds.ts             # Discord embeds, button controls & history/search select menus
-│       ├── interactions.ts       # Slash command, button & select menu router
-│       ├── prefixCommands.ts     # Optional ! prefix command handler
-│       └── presenceManager.ts    # Dynamic Discord bot presence & activity formatter
+│   │   ├── musicService.ts       # Core orchestration, queue & guild locks
+│   │   ├── lavalinkAdapter.ts    # Lavalink v4 player manager adapter
+│   │   ├── autocomplete.ts       # History + YouTube search suggestion client
+│   │   ├── autoplay.ts           # YouTube Mix radio candidate selection
+│   │   ├── lyrics.ts             # Zero-key LRCLIB lookup & stanza pagination
+│   │   ├── spotify.ts            # Spotify URL parser & match scorer
+│   │   ├── potTokenManager.ts    # Automated poToken + visitorData refresh loop
+│   │   ├── trackCache.ts         # Short-TTL LRU track cache
+│   │   ├── timestamp.ts          # Seek timestamp parser
+│   │   └── youtube.ts            # YouTube URL normalization
+│   └── standalone/               # Launcher, supervisor, web dashboard & CLI wizard
 └── tests/                        # Unit & integration test suite
 ```
+
+</details>
+
+---
 
 ## Acknowledgements
 
@@ -121,14 +144,13 @@ No actual human sleep schedules were harmed—mostly because the AI doesn't slee
 
 Built collaboratively by [@ycangurkok](https://github.com/ycangurkok) and **Antigravity** (Google DeepMind).
 
-Muzak stands on the shoulders of these awesome open-source projects:
+Muzak stands on the shoulders of these awesome open-source projects & services:
 
-- **[discord.js](https://github.com/discordjs/discord.js)** — Discord API library powering slash commands, embeds, buttons, and voice state
-- **[Lavalink](https://github.com/lavalink-devs/Lavalink)** — Standalone audio sending node handling 48kHz Opus streaming and filters
-- **[lavalink-client](https://github.com/Tomato6966/lavalink-client)** — TypeScript Lavalink v4 client and queue/player manager
-- **[youtube-source](https://github.com/lavalink-devs/youtube-source)** — Lavalink YouTube plugin keeping InnerTube playback alive
-- **[LavaSrc](https://github.com/topi314/LavaSrc)** — Multi-source Lavalink plugin for Spotify metadata & playback integration
+- **[discord.js](https://github.com/discordjs/discord.js)** — Discord API library powering slash commands, autocomplete, embeds, buttons, and voice state
+- **[Lavalink](https://github.com/lavalink-devs/Lavalink)** & **[lavalink-client](https://github.com/Tomato6966/lavalink-client)** — Audio node handling 48kHz Opus streaming and TypeScript queue/player management
+- **[youtube-source](https://github.com/lavalink-devs/youtube-source)** & **[LavaSrc](https://github.com/topi314/LavaSrc)** — Lavalink YouTube InnerTube & Spotify metadata/playback plugins
 - **[yt-cipher](https://github.com/kikkia/yt-cipher)** & **[yt-dlp/ejs](https://github.com/yt-dlp/ejs)** — Remote YouTube signature/nsig cipher solver
 - **[bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider)** — Automated Proof-of-Origin (`poToken`) generator
-- **[Node.js](https://nodejs.org/)**, **[TypeScript](https://www.typescriptlang.org/)**, **[Deno](https://deno.com/)**, & **[Eclipse Temurin (OpenJDK)](https://adoptium.net/)** — Core runtimes, embedded `node:sqlite`, `deno compile`, and `jlink` JRE packaging
+- **[LRCLIB](https://lrclib.net/)** — Free, open lyrics database powering `/lyrics`
+- **[Node.js](https://nodejs.org/)**, **[TypeScript](https://www.typescriptlang.org/)**, **[Deno](https://deno.com/)**, & **[Eclipse Temurin](https://adoptium.net/)** — Runtimes, embedded `node:sqlite`, `deno compile`, and `jlink` JRE packaging
 - **[AppImage](https://appimage.org/)** & **[Inno Setup](https://jrsoftware.org/isinfo.php)** — Single-file Linux executables and per-user Windows installers
